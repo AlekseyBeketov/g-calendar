@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 const FLAG: &str = "--check-notifications";
 const CALLBACK_LIMIT: Duration = Duration::from_secs(5);
-const DELIVERY_LIMIT: Duration = Duration::from_secs(22);
 const HELP: &str = "Use --check-notifications, or --check-notifications={deliver|schedule-quit|verify-quit}:<token> (16–64 ASCII letters, digits or hyphens).";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -138,13 +137,13 @@ fn cleanup(center: &MacOSNotificationCenter, ids: &[String; 2]) -> Result<(), &'
 
 fn schedule(
     center: &MacOSNotificationCenter,
-    ids: &[String; 2],
+    notifications: impl IntoIterator<Item = (usize, String)>,
     delay: i64,
 ) -> Result<(), &'static str> {
     let now = chrono::Utc::now();
-    for (i, id) in ids.iter().enumerate() {
+    for (i, id) in notifications {
         let request = NotificationRequest {
-            identifier: id.clone(),
+            identifier: id,
             title: "Проверка уведомлений календаря".to_owned(),
             subtitle: None,
             body: match i {
@@ -152,7 +151,7 @@ fn schedule(
                 _ => "Синтетическая задача. Можно закрыть.",
             }
             .to_owned(),
-            fire_date: now + chrono::TimeDelta::seconds(delay + i as i64 * 2),
+            fire_date: now + chrono::TimeDelta::seconds(delay),
             metadata: Default::default(),
         };
         let (sender, receiver) = mpsc::channel();
@@ -200,49 +199,60 @@ pub fn run(stage: Stage) -> Result<(), &'static str> {
         Stage::Status => unreachable!(),
     };
     let ids = ids(token);
-    if matches!(stage, Stage::Deliver(_) | Stage::ScheduleQuit(_)) {
-        if pending(&center, &ids)?.contains(&true)
-            || delivered(&native, &ids, None)?.contains(&true)
-        {
-            return Err("synthetic token is already present; use a fresh token");
-        }
-        let scheduled = schedule(
-            &center,
-            &ids,
-            if matches!(stage, Stage::Deliver(_)) {
-                5
-            } else {
-                14
-            },
-        )
-        .and_then(|_| pending(&center, &ids));
-        if scheduled != Ok([true; 2]) {
+    if pending(&center, &ids)?.contains(&true)
+        || (matches!(stage, Stage::Deliver(_) | Stage::ScheduleQuit(_))
+            && delivered(&native, &ids, None)?.contains(&true))
+    {
+        return Err("synthetic token is already present; use a fresh token");
+    }
+    if matches!(stage, Stage::Deliver(_)) {
+        let result = (|| {
+            for (i, id) in ids.iter().enumerate() {
+                schedule(&center, [(i, id.clone())], 4)?;
+                let deadline = Instant::now() + Duration::from_secs(12);
+                loop {
+                    if delivered(&native, &ids, None)?[i] {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(if i == 0 {
+                            "test event not delivered"
+                        } else {
+                            "test task not delivered"
+                        });
+                    }
+                    run_loop_slice();
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                println!(
+                    "NOTIFICATION_CONFIRMED kind={}",
+                    if i == 0 { "event" } else { "task" }
+                );
+            }
+            Ok(())
+        })();
+        cleanup(&center, &ids)?;
+        result?;
+        println!(
+            "NOTIFICATION_DELIVERED action={scoped_action} event=true task=true scope=macos-delivered-not-banner"
+        );
+        return Ok(());
+    }
+    if matches!(stage, Stage::ScheduleQuit(_)) {
+        let result = schedule(&center, ids.iter().cloned().enumerate(), 14)
+            .and_then(|_| pending(&center, &ids));
+        if result != Ok([true; 2]) {
             cleanup(&center, &ids)?;
             return Err("both exact synthetic requests were not confirmed pending");
         }
         println!("NOTIFICATION_PENDING action={scoped_action} event=true task=true");
-        if matches!(stage, Stage::ScheduleQuit(_)) {
-            return Ok(());
-        }
+        return Ok(());
     }
-    let result = (|| {
-        if matches!(stage, Stage::VerifyQuit(_)) {
-            return if delivered(&native, &ids, Some(started))? == [true; 2] {
-                Ok(())
-            } else {
-                Err("both exact synthetic requests were not delivered before the verifier started")
-            };
-        }
-        let deadline = Instant::now() + DELIVERY_LIMIT;
-        while Instant::now() < deadline {
-            if delivered(&native, &ids, None)? == [true; 2] {
-                return Ok(());
-            }
-            run_loop_slice();
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        Err("both exact synthetic requests were not observed in macOS Delivered")
-    })();
+    let result = if delivered(&native, &ids, Some(started))? == [true; 2] {
+        Ok(())
+    } else {
+        Err("both exact synthetic requests were not delivered before the verifier started")
+    };
     cleanup(&center, &ids)?;
     result?;
     println!(
