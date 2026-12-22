@@ -107,8 +107,29 @@ impl eframe::App for DesktopShell {
 }
 
 #[cfg(target_vendor = "apple")]
-fn main() -> eframe::Result {
+fn calendar_viewport(
+    title: &str,
+    capture_options: Option<VisualDemoOptions>,
+) -> eframe::egui::ViewportBuilder {
     use eframe::egui;
+    egui::ViewportBuilder::default()
+        .with_title(title)
+        // eframe otherwise replaces the macOS bundle icon at runtime. An
+        // explicit empty IconData preserves the signed .icns, including Retina sizes.
+        .with_icon(egui::IconData::default())
+        .with_title_shown(false)
+        // Hide the native material, not the traffic lights. Otherwise
+        // AppKit draws an opaque titlebar over the full-size Rust toolbar.
+        .with_titlebar_shown(false)
+        .with_titlebar_buttons_shown(true)
+        .with_fullsize_content_view(true)
+        .with_app_id("com.alexbeketov.gcalendar")
+        .with_inner_size(capture_options.map_or([1340.0, 790.0], VisualDemoOptions::size))
+        .with_min_inner_size([820.0, 560.0])
+}
+
+#[cfg(target_vendor = "apple")]
+fn main() -> eframe::Result {
     use g_calendar::CalendarApp;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match notification_probe::parse_args(&args) {
@@ -146,17 +167,7 @@ fn main() -> eframe::Result {
     };
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_title_shown(false)
-            // Hide the native material, not the traffic lights. Otherwise
-            // AppKit draws an opaque titlebar over the full-size Rust toolbar.
-            .with_titlebar_shown(false)
-            .with_titlebar_buttons_shown(true)
-            .with_fullsize_content_view(true)
-            .with_app_id("com.alexbeketov.gcalendar")
-            .with_inner_size(capture_options.map_or([1340.0, 790.0], VisualDemoOptions::size))
-            .with_min_inner_size([820.0, 560.0]),
+        viewport: calendar_viewport(title, capture_options),
         persist_window: false,
         ..Default::default()
     };
@@ -296,4 +307,16 @@ mod tests {
 #[cfg(not(target_vendor = "apple"))]
 fn main() {
     eprintln!("g-calendar currently supports macOS only");
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[test]
+fn dock_uses_the_macos_bundle_icon_instead_of_eframe_default() {
+    // A missing icon option is not equivalent to explicit empty: eframe
+    // interprets None as a request to install its own default artwork.
+    let viewport = calendar_viewport("Календарь", None);
+    assert_eq!(
+        viewport.icon.as_deref(),
+        Some(&eframe::egui::IconData::default())
+    );
 }
