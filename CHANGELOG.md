@@ -2,6 +2,10 @@
 
 User-facing changes are recorded here. Git tags use `vMAJOR.MINOR.PATCH`; each distributed build also has a strictly increasing build number.
 
+## 1.0.1 — 2026-12-22
+
+- Restore the calendar’s own icon in the macOS Dock.
+
 ## 1.0.0 — 2026-12-22
 
 - Replace the SwiftUI application with the new Rust desktop application.
