@@ -34,3 +34,9 @@ None.
 ## Follow-up scope: 2026-10-10
 
 Add configurable workspace shortcuts, inline local reminder time, persistent notification preference/current icon, login-at-system-start option, writable-first calendar ordering/default, intuitive disclosure, pointer hit regions, all-board task scope and board columns, and verified native task moves. Requirements and completion evidence are recorded in the capability specs and tasks.md; execution plans are local artifacts.
+
+## Full Rust rewrite: 2026-12-09
+
+The owner requested an end-to-end migration of the macOS application and its automated tests to Rust while preserving the product behavior and design. Use the existing capability specs, `docs/requirements.md`, `docs/ACCEPTANCE_CONTRACT.md`, and `docs/ui.md` as the parity contract. Choose `egui/eframe` for an all-Rust desktop UI, with narrowly scoped Rust bindings to macOS APIs where required. Keep build, release, and packaging scripts as shell scripts; they may be adjusted to compile and bundle the Rust application, but are not part of the language rewrite.
+
+The Swift implementation remains a temporary behavioral reference until each Rust slice passes its fixture parity gate. The final application and automated tests must be Rust; the Rust app bundle must not depend on a Swift runtime. Do not remove or bypass product capabilities to make the migration appear complete.

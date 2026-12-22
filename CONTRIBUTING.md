@@ -1,6 +1,6 @@
 # Работа с репозиторием
 
-Это native SwiftUI/AppKit macOS-приложение. Рабочий target — arm64/macOS 13+; сборка и tests требуют Apple Command Line Tools. Package-manager workflow, `Package.swift` и Xcode project сейчас отсутствуют. Лицензия и условия публичного распространения ещё не выбраны: этот документ не предоставляет лицензию и не обещает приём contributions или сроки ответа.
+Это нативное Rust-приложение для macOS. Нужны Rust с Cargo и Apple Command Line Tools; поддерживается Apple Silicon/macOS 13+. Старые исходники SwiftUI доступны по тегу v0.2.1.
 
 ## Перед изменениями
 
@@ -16,8 +16,8 @@
 ```sh
 ./scripts/build-app.sh
 ./scripts/test.sh
-env G_CALENDAR_TEST_OPTIMIZE=1 ./scripts/test.sh
-./scripts/test-native-ui.sh
+./scripts/test-rust-e2e.sh --verify-bundle
+cargo clippy --locked --all-targets -- -D warnings
 ./scripts/test-installers.sh
 git diff --check
 ```

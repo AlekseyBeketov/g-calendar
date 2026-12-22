@@ -1,0 +1,55 @@
+[package]
+name = "g-calendar"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+base64 = "=0.23.1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+eframe = "0.37.0"
+fontique = "=0.11.1"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ring = "=0.17.14"
+security-framework = "=3.7.0"
+url = "=2.5.9"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+block2 = { version = "=0.6.2", default-features = false, features = ["std"] }
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem"] }
+objc2-user-notifications = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "UNNotification",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationSettings",
+    "UNNotificationSound",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSDate",
+    "NSData",
+    "NSDictionary",
+    "NSCalendar",
+    "NSError",
+    "NSHTTPCookieStorage",
+    "NSOperation",
+    "NSObject",
+    "NSString",
+    "NSUserDefaults",
+    "NSURL",
+    "NSURLCache",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSURLError",
+    "NSTimeZone",
+] }

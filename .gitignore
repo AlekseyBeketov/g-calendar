@@ -1,5 +1,6 @@
 # Local build products and SwiftPM state
 .build/
+/target/
 .swiftpm/
 DerivedData/
 /build/

@@ -23,7 +23,7 @@ PUBLIC_KEY="$("$SPARKLE_ROOT/bin/generate_keys" --account g-calendar -p)"
 OUTPUT="$(cd "$OUTPUT" && pwd)"
 STAGE="$(mktemp -d "$ROOT/.build/.update-feed.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
-NAME="g-calendar-$VERSION-arm64-preview"
+NAME="g-calendar-$VERSION-arm64"
 cp "$OUTPUT/$NAME.zip" "$STAGE/$NAME.zip"
 cp "$NOTES" "$STAGE/$NAME.md"
 "$SPARKLE_ROOT/bin/generate_appcast" --account g-calendar --maximum-deltas 0 --embed-release-notes \

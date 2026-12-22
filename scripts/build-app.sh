@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/dist/g-calendar.app"
 BUILD_ROOT="$ROOT/.build/g-calendar"
 BUILD_DIR="$BUILD_ROOT/run-$$"
+CARGO_TARGET_DIR="$BUILD_ROOT/cargo-target"
 STAGE="$BUILD_DIR/g-calendar.app"
 BACKUP=""
 
@@ -15,10 +16,7 @@ restore_previous_app() {
 }
 trap restore_previous_app EXIT
 
-mkdir -p "$BUILD_DIR" "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
-source "$ROOT/scripts/swift-toolchain.sh"
-configure_swift_compiler "$BUILD_ROOT"
-SPARKLE_ROOT="$("$ROOT/scripts/fetch-sparkle.sh")"
+mkdir -p "$BUILD_DIR" "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources" "$ROOT/dist"
 
 if [[ -e "$APP" && ! -f "$APP/Contents/Resources/g-calendar-build-origin.txt" ]]; then
   printf '%s\n' "Refusing to replace an app bundle not created by scripts/build-app.sh: $APP" >&2
@@ -31,20 +29,26 @@ ICON_NAME="WorkspaceIcon-${ICON_DIGEST:0:12}"
 cp "$ROOT/resources/AppIcon.icns" "$STAGE/Contents/Resources/$ICON_NAME.icns"
 cp -R "$ROOT/resources/AuthorSupport" "$STAGE/Contents/Resources/AuthorSupport"
 cp "$ROOT/resources/GoogleSignIn/g-logo.png" "$STAGE/Contents/Resources/GoogleSignInLogo.png"
-mkdir -p "$STAGE/Contents/Frameworks"
-/usr/bin/ditto "$SPARKLE_ROOT/Sparkle.framework" "$STAGE/Contents/Frameworks/Sparkle.framework"
-cp "$SPARKLE_ROOT/LICENSE" "$STAGE/Contents/Resources/Sparkle-LICENSE.txt"
 
-SOURCE_FILES=("$ROOT"/Sources/GCalendar/*.swift)
-OPTIMIZATION="-O"
-if [[ "${G_CALENDAR_DEBUG_BUILD:-0}" == "1" ]]; then OPTIMIZATION="-Onone"; fi
-"${G_CALENDAR_SWIFT[@]}" "$OPTIMIZATION" -parse-as-library -target arm64-apple-macosx13.0 \
-  -framework SwiftUI -framework AppKit -framework UserNotifications -framework ServiceManagement \
-  -F "$SPARKLE_ROOT" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-  "${SOURCE_FILES[@]}" -o "$STAGE/Contents/MacOS/g-calendar"
+CARGO_PROFILE="release"
+CARGO_BUILD_ARGS=(--manifest-path "$ROOT/Cargo.toml" --locked --target aarch64-apple-darwin)
+if [[ "${G_CALENDAR_DEBUG_BUILD:-0}" == "1" ]]; then
+  CARGO_PROFILE="debug"
+  CARGO_BUILD_ARGS+=(--profile dev)
+else
+  CARGO_BUILD_ARGS+=(--release)
+fi
+MACOSX_DEPLOYMENT_TARGET=13.0 CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+  cargo build "${CARGO_BUILD_ARGS[@]}"
+cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/$CARGO_PROFILE/g-calendar" "$STAGE/Contents/MacOS/g-calendar"
 
 cp "$ROOT/resources/Info.plist" "$STAGE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile $ICON_NAME" "$STAGE/Contents/Info.plist"
+# Use the same signed update channel and native identifier as 0.2.x.
+SPARKLE_ROOT="$("$ROOT/scripts/fetch-sparkle.sh")"
+mkdir -p "$STAGE/Contents/Frameworks"
+/usr/bin/ditto "$SPARKLE_ROOT/Sparkle.framework" "$STAGE/Contents/Frameworks/Sparkle.framework"
+cp "$SPARKLE_ROOT/LICENSE" "$STAGE/Contents/Resources/Sparkle-LICENSE.txt"
 printf '%s\n' 'built-by=scripts/build-app.sh' > "$STAGE/Contents/Resources/g-calendar-build-origin.txt"
 /usr/bin/plutil -lint "$STAGE/Contents/Info.plist"
 BUNDLE_IDENTIFIER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE/Contents/Info.plist")"

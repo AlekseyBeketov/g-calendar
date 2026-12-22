@@ -80,7 +80,7 @@ if [[ -n "$ARTIFACTS" ]]; then
   [[ "$(manifest_key bundleIdentifier)" == com.alexbeketov.gcalendar ]] || fail 'Manifest bundle identity mismatch'
   if [[ "$MODE" != signed ]]; then
     DISTRIBUTION="$MODE"
-    if [[ "$MODE" == preview ]]; then DISTRIBUTION=unsigned-preview; fi
+    if [[ "$MODE" == preview ]]; then DISTRIBUTION=ad-hoc-update; fi
     [[ "$(manifest_key signing)" == ad-hoc && "$(manifest_key distribution)" == "$DISTRIBUTION" && "$(manifest_key notarized)" == false ]] || fail 'Preview manifest misrepresents signing'
   else
     [[ "$(manifest_key signing)" == developer-id && "$(manifest_key distribution)" == release && "$(manifest_key teamID)" == "$TEAM" ]] || fail 'Manifest publisher mismatch'
@@ -88,7 +88,6 @@ if [[ -n "$ARTIFACTS" ]]; then
   fi
   PREFIX="g-calendar-$VERSION-arm64"
   if [[ "$MODE" == local ]]; then PREFIX="$PREFIX-local"; fi
-  if [[ "$MODE" == preview ]]; then PREFIX="$PREFIX-preview"; fi
   [[ "$(manifest_key assets.0)" == "$PREFIX.zip" && "$(manifest_key assets.1)" == "$PREFIX.dmg" ]] || fail 'Manifest asset names mismatch'
   if manifest_key assets.2 >/dev/null 2>&1; then fail 'Unexpected manifest asset'; fi
   DMG="$ARTIFACTS/$PREFIX.dmg"

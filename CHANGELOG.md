@@ -2,6 +2,14 @@
 
 User-facing changes are recorded here. Git tags use `vMAJOR.MINOR.PATCH`; each distributed build also has a strictly increasing build number.
 
+## 1.0.0 — 2026-12-22
+
+- Replace the SwiftUI application with the new Rust desktop application.
+- Use Google Calendar and Tasks in a redesigned calendar, list and columns workspace.
+- Move calendar events directly on the grid in 15-minute steps; verify the change with Google.
+- Preserve the existing Google sign-in and the application identity used for updates and notifications.
+- Keep the 0.2.1 source and artifacts available for rollback.
+
 ## 0.2.1 — 2026-11-25
 
 - Improve scrolling through large task lists and board columns.

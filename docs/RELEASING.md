@@ -1,22 +1,22 @@
 # Упаковка и выпуск macOS
 
-Текущая сборка — **0.2.1 (build 5), arm64, macOS 13+**. Apple Developer Program не используется. Поддерживаются локальные ad-hoc пакеты и явный режим **unsigned-preview** с подписанной EdDSA лентой и ZIP для Sparkle. EdDSA подтверждает подлинность обновления, но не заменяет Apple notarization или первую проверку Gatekeeper. Публичный Release автоматически не создаётся.
+Текущая сборка — **1.0.0 (build 6), arm64, macOS 13+**. Apple Developer Program не используется. Поддерживаются локальные ad-hoc пакеты и явный режим **ad-hoc-update** с подписанной EdDSA лентой и ZIP для Sparkle. EdDSA подтверждает подлинность обновления, но не заменяет Apple notarization или первую проверку Gatekeeper. Публичный Release автоматически не создаётся.
 
 ## Выпустить обновление через GitHub Releases
 
 1. Запишите пользовательские изменения в `CHANGELOG.md` и подготовьте короткий Markdown-файл примечаний для конкретного выпуска. Каждый логический продуктовый change проходит проверки и получает отдельный коммит; push исходников не публикует приложение.
-2. Поднимите SemVer и build number: `./scripts/set-version.sh --version 0.3.0`. Числовой `CFBundleVersion` должен строго увеличиваться; именно по нему Sparkle сравнивает версии. Для воспроизводимого номера можно передать `--build N`, но он также должен быть больше текущего. Просмотрите и закоммитьте diff plist и changelog.
+2. Поднимите SemVer и build number: `./scripts/set-version.sh --version 1.0.1`. Числовой `CFBundleVersion` должен строго увеличиваться; именно по нему Sparkle сравнивает версии. Для воспроизводимого номера можно передать `--build N`, но он также должен быть больше текущего. Просмотрите и закоммитьте diff plist и changelog.
 3. Выполните релевантные проверки и `./scripts/build-app.sh`. Перед первой упаковкой выполните `./scripts/setup-installer-tools.sh`: pinned Python-инструменты Finder layout устанавливаются только в ignored `.build/installer-layout-venv`, без изменения системного Python. Все исходники, версия в bundle и будущий tag должны относиться к одному проверенному коммиту.
 4. Подготовьте файлы в новом каталоге:
 
 ```sh
-./scripts/prepare-update.sh --output dist/packages/0.3.0-preview --notes /absolute/path/to/release-notes.md
-./scripts/test-updates.sh dist/packages/0.3.0-preview
+./scripts/prepare-update.sh --output dist/packages/1.0.1-preview --notes /absolute/path/to/release-notes.md
+./scripts/test-updates.sh dist/packages/1.0.1-preview
 ```
 
-Пример предполагает уже выбранную версию 0.3.0; не выполняйте bump только ради чтения инструкции. Helper создаёт `g-calendar-<version>-arm64-preview.dmg`, ZIP, `release-manifest.json`, `SHA256SUMS` и **`appcast.xml`**. Он проверяет соответствие публичного ключа в bundle ключу Keychain, подписывает ленту и архив, проверяет подписи и финальные checksum. Подписанный XML нельзя редактировать после генерации.
+Пример предполагает уже выбранную версию 1.0.1; не выполняйте bump только ради чтения инструкции. Helper создаёт `g-calendar-<version>-arm64.dmg`, ZIP, `release-manifest.json`, `SHA256SUMS` и **`appcast.xml`**. Он проверяет соответствие публичного ключа в bundle ключу Keychain, подписывает ленту и архив, проверяет подписи и финальные checksum. Подписанный XML нельзя редактировать после генерации.
 
-5. По отдельному запросу владельца создайте draft GitHub Release с тегом `v<version>` на проверенный source commit и приложите **все пять файлов**. Просмотрите release notes, архитектуру, manifest (`signing=ad-hoc`, `distribution=unsigned-preview`, `notarized=false`) и проверьте установку скачанного DMG на Mac с сохранённым quarantine. Затем публикуйте только после явного разрешения. Не выдавайте SHA-256 или EdDSA за Developer ID. Официальные варианты пользовательского первого открытия описывает [Apple](https://support.apple.com/en-us/102445); не отключайте Gatekeeper и не удаляйте quarantine.
+5. По отдельному запросу владельца создайте draft GitHub Release с тегом `v<version>` на проверенный source commit и приложите **все пять файлов**. Просмотрите release notes, архитектуру, manifest (`signing=ad-hoc`, `distribution=ad-hoc-update`, `notarized=false`) и проверьте установку скачанного DMG на Mac с сохранённым quarantine. Затем публикуйте только после явного разрешения. Не выдавайте SHA-256 или EdDSA за Developer ID. Официальные варианты пользовательского первого открытия описывает [Apple](https://support.apple.com/en-us/102445); не отключайте Gatekeeper и не удаляйте quarantine.
 6. Release должен быть обычным стабильным **Latest**, поскольку приложение читает `https://github.com/AlekseyBeketov/g-calendar/releases/latest/download/appcast.xml`. Draft/prerelease не является этим каналом. Внутри ленты ZIP указывает на конкретный tag, поэтому старые архивы и теги не перезаписывают.
 
 Обычная публикация исходников или создание тега без `appcast.xml` не включает обновление пользователей. До первого опубликованного appcast ручная проверка может показать ошибку недоступной ленты. Последующие подписанные версии появятся у пользователей с включённым автообновлением примерно в течение суток работы приложения; ручная проверка доступна сразу.
@@ -34,7 +34,7 @@
 Для следующего осознанного изменения версии используйте helper до сборки:
 
 ```sh
-./scripts/set-version.sh --version 0.3.0
+./scripts/set-version.sh --version 1.0.1
 ```
 
 Скрипт проверяет SemVer, обновляет `CFBundleShortVersionString` и увеличивает числовой `CFBundleVersion`. Если нужен заданный номер сборки, передайте `--build N`. После этого просмотрите diff `resources/Info.plist` и только затем собирайте пакет. Сам helper не создаёт Git tag, Release или фоновые обновления.

@@ -28,7 +28,6 @@ BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$BUILD" =~ ^[0-9]+$ ]] || fail 'Unsafe version or build'
 PREFIX="g-calendar-$VERSION-arm64"
 if [[ "$MODE" == local ]]; then PREFIX="$PREFIX-local"; fi
-if [[ "$MODE" == preview ]]; then PREFIX="$PREFIX-preview"; fi
 OUTPUT="${OUTPUT:-$ROOT/dist/packages/$VERSION-arm64-$MODE}"
 mkdir -p "$OUTPUT"
 OUTPUT="$(cd "$OUTPUT" && pwd)"
@@ -98,7 +97,7 @@ else
   SIGNING=developer-id; NOTARIZED=false; TEAM_JSON="\"$G_CALENDAR_TEAM_ID\""
 fi
 DISTRIBUTION="$MODE"
-if [[ "$MODE" == preview ]]; then DISTRIBUTION=unsigned-preview; fi
+if [[ "$MODE" == preview ]]; then DISTRIBUTION=ad-hoc-update; fi
 cat > "$STAGE/release-manifest.json" <<EOF
 {
   "version": "$VERSION", "build": "$BUILD", "architecture": "arm64",
@@ -113,7 +112,7 @@ printf 'PACKAGES=%s\n' "$OUTPUT"
 if [[ "$MODE" == release ]]; then
   printf '%s\n' 'DMG_NOTARIZATION_PENDING: run notarize-release.sh; do not distribute these intermediate artifacts.'
 elif [[ "$MODE" == preview ]]; then
-  printf '%s\n' 'UNSIGNED_PREVIEW: ad-hoc app; Apple notarization and Gatekeeper acceptance are not claimed.'
+  printf '%s\n' 'AD_HOC_UPDATE: app; Apple notarization and Gatekeeper acceptance are not claimed.'
 else
   printf '%s\n' 'LOCAL_ONLY: ad-hoc preview; not a notarized public release.'
 fi

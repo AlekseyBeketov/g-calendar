@@ -78,7 +78,7 @@ echo "Updating tgrep in $index_root/tgrep"
 if ! "$tgrep_bin" index "$repo" --index-path "$index_root/tgrep" "${force[@]}" \
     --exclude node_modules --exclude bin --exclude obj --exclude .git \
     --exclude .codegraph --exclude .hermes --exclude .local-indexes \
-    --exclude .worktrees --exclude .build --exclude .swiftpm --exclude dist \
+    --exclude .worktrees --exclude target --exclude .build --exclude .swiftpm --exclude dist \
     --exclude DerivedData --exclude build --exclude graphify-out; then
   echo "Graphify completed, but tgrep failed; indexes are only partially updated." >&2
   exit 1

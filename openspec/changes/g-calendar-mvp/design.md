@@ -105,3 +105,34 @@ Use pinned Sparkle 2.10.0 with a public EdDSA key in Info.plist and a private ke
 After Google authorization, present a short second setup step with independent automatic-update and launch-at-login options. Completion is persisted, Google reads start after completion, and unresolved mutation recovery takes precedence. Initialize Sparkle without starting it; only a normal completed setup may start the updater. Demo and diagnostic sessions never instantiate it. Settings retain both options and expose the app version and a manual update check. Defer an installation relaunch while a Google mutation or durable verification is unresolved.
 
 Release tooling distinguishes local, unsigned-preview and future Developer ID paths. The local prepare-update helper creates versioned DMG/ZIP, signed appcast, manifest and checksums, verifies them and performs no GitHub mutation. A maintainer must explicitly publish all assets under the matching stable tag; pushing source or tagging alone is insufficient. SemVer/build changes and user-facing changes are maintained with set-version.sh and CHANGELOG.md. README.md is English with a leading link to README.ru.md; keep both synchronized.
+
+## Full Rust rewrite follow-up (2026-12-09)
+
+### Context and goals
+
+The current product is a 58-file Swift macOS app with a 16-file automated test suite and many tested Google, calendar, task, cache, reminder, settings, and distribution behaviors. The migration is a behavior-preserving replacement, not a feature reset. macOS remains the only supported target for this work. The original implementation and its fixture cases are the reference until Rust reaches the same acceptance gates.
+
+### Decisions
+
+1. **All-Rust application UI: egui/eframe.** Use a Rust widget toolkit rather than Tauri because the owner requires the application and tests in Rust. `eframe` supplies the native event loop and window while `egui` supplies the rendered controls. Its documented `accesskit` feature is enabled by default; still verify the actual accessibility tree and VoiceOver behavior on macOS. Build the approved Pixel Paper appearance from the existing tokens and keep `docs/ui.md` as the visual and interaction contract. Custom-rendered controls will not inherit SwiftUI's appearance, keyboard behavior, or semantics automatically.
+2. **Native macOS behavior behind a small Rust boundary.** Use Rust bindings to AppKit, Keychain, UserNotifications, ServiceManagement, and the existing Sparkle integration only where the product needs macOS services. Keep unsafe FFI out of domain and presentation rules, isolate it in the platform adapter, and document each unsafe block's safety conditions. Do not add a Swift shim to the shipped application.
+3. **Rust domain and UI are testable without the network or macOS permissions.** Put models, date-only rules, projections, pagination, cache transactions, mutation verification, and state transitions behind typed interfaces. Automated tests use synthetic JSON and fake transports/schedulers; live Google write acceptance remains separately authorized and scoped by the existing contract.
+4. **Migrate in gated vertical slices.** Port behavior and its fixture tests together. Keep the Swift source as a comparison reference until its corresponding Rust checks pass. Build the prototype before broad UI migration and prove window startup, app identity, keyboard access, accessibility nodes, and the current visual direction. If egui cannot meet the documented macOS accessibility and interaction gates, evaluate direct AppKit bindings from Rust before porting the remaining screens.
+5. **Keep release tooling in shell.** Preserve the current release and packaging workflow and its safety checks. Adapt the build/test scripts only as necessary to compile Rust and assemble the same `.app`, icon, resources, update framework, and artifact paths. The scripts remain shell, not application code.
+6. **Measure before claiming optimization.** Record the current Swift fixture/performance baseline and repeat the same workload on Rust optimized builds. Report UI latency, scroll work, process memory, and launch separately from Google/network time. No speed or memory improvement is presumed by the language choice.
+
+### Agent workflow
+
+Use separate, bounded agent tasks for source inventories, reference-repository research, and independently owned Rust modules. Each implementation task receives explicit file ownership and parity tests; integration, security-sensitive boundaries, the shared fixture contract, and final acceptance remain coordinated centrally. The supplied Arke, Mimvox, and Serein repositories are architecture references, not verified language-rewrite or agent-development case studies; do not copy code or claim they prove migration safety.
+
+### Risks and gates
+
+- **Custom UI differs from native SwiftUI.** Compare synthetic screens against the approved design at supported sizes/themes; inspect keyboard focus and the AccessKit tree. VoiceOver and visual acceptance remain explicit gates.
+- **macOS framework bindings add unsafe and version-sensitive code.** Keep them behind a small adapter and test the pure Rust caller with fakes; build and run each system integration on macOS.
+- **Feature loss during broad translation.** Maintain per-capability parity tasks and translate the existing synthetic scenarios before retiring Swift sources/tests.
+- **Performance may not improve.** Use the same datasets, machine conditions, optimized build, and metrics for both implementations; report neutral or negative results accurately.
+- **Packaging may need adaptation.** Keep packaging scripts and established bundle identity/resources, but update their build input from Swift compilation to the Rust binary and retain existing integrity and signing claims.
+
+### Migration and rollback
+
+Keep the current Swift app buildable while the Rust prototype and domain slices are incomplete. Switch the default local bundle to Rust only after the parity suite for a vertical slice passes. At final cutover, the app executable and test suite are Rust-only; remove Swift product/test sources from the active build. Rollback during migration is returning to the existing Swift target and scripts without deleting user data or changing Google credentials. Preserve all explicit-write and synthetic-demo restrictions throughout.
