@@ -3,6 +3,10 @@
 //! The Rust-owned service is separate; a read-only adapter can borrow the
 //! legacy Swift credential without copying or changing it.
 
+use crate::diagnostics::{
+    DiagnosticsLogger, KeychainDiagnosticFailure, KeychainDiagnosticStage as Stage,
+    KeychainItemKind,
+};
 use crate::google_oauth::{
     GOOGLE_AUTH_URI, GOOGLE_TOKEN_URI, GoogleOAuthClientConfiguration, GoogleOAuthEndpoint,
 };
@@ -83,91 +87,203 @@ trait GenericPasswordKeychain: Send + Sync {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum KeychainError {
     NotFound,
-    Unavailable,
+    Unavailable { stage: Stage, status: i32 },
 }
 
 #[derive(Default)]
 struct SystemGenericPasswordKeychain;
 
-impl GenericPasswordKeychain for SystemGenericPasswordKeychain {
-    fn read(&self, service: &str, account: &str) -> Result<Vec<u8>, KeychainError> {
-        use security_framework::passwords::{PasswordOptions, generic_password};
-
-        generic_password(PasswordOptions::new_generic_password(service, account)).map_err(|error| {
-            if error.code() == ERR_SEC_ITEM_NOT_FOUND {
-                KeychainError::NotFound
-            } else {
-                KeychainError::Unavailable
+impl SystemGenericPasswordKeychain {
+    /// Explicitly target the user-domain default *file-based* Keychain. No
+    /// access-group entitlements, data-protection fallback, or global Keychain
+    /// changes are involved. A missing/locked Keychain fails closed.
+    fn user_keychain() -> Result<security_framework::os::macos::keychain::SecKeychain, KeychainError>
+    {
+        use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+        SecKeychain::default_for_domain(SecPreferencesDomain::User).map_err(|error| {
+            KeychainError::Unavailable {
+                stage: Stage::OpenUserKeychain,
+                status: error.code(),
             }
         })
     }
 
-    fn write(&self, service: &str, account: &str, value: &[u8]) -> Result<(), KeychainError> {
-        use security_framework::access_control::{ProtectionMode, SecAccessControl};
-        use security_framework::passwords::{
-            AccessControlOptions, PasswordOptions, generic_password, set_generic_password,
-            set_generic_password_options,
-        };
-
-        // Updating an existing Swift-created item through the simpler API
-        // retains its existing access attributes. New items receive the same
-        // after-first-unlock, device-only protection as the Swift store.
-        match generic_password(PasswordOptions::new_generic_password(service, account)) {
-            Ok(_) => {
-                return set_generic_password(service, account, value)
-                    .map_err(|_| KeychainError::Unavailable);
-            }
-            Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => {}
-            Err(_) => return Err(KeychainError::Unavailable),
+    fn failure(stage: Stage, status: i32) -> KeychainError {
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            KeychainError::NotFound
+        } else {
+            KeychainError::Unavailable { stage, status }
         }
+    }
+}
 
-        let access_control = SecAccessControl::create_with_protection(
-            Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly),
-            AccessControlOptions::empty().bits(),
-        )
-        .map_err(|_| KeychainError::Unavailable)?;
-        let mut options = PasswordOptions::new_generic_password(service, account);
-        options.set_access_control(access_control);
-        set_generic_password_options(value, options).map_err(|error| {
-            if error.code() == ERR_SEC_ITEM_NOT_FOUND {
-                KeychainError::NotFound
-            } else {
-                KeychainError::Unavailable
+impl GenericPasswordKeychain for SystemGenericPasswordKeychain {
+    fn read(&self, service: &str, account: &str) -> Result<Vec<u8>, KeychainError> {
+        let keychain = Self::user_keychain()?;
+        keychain
+            .find_generic_password(service, account)
+            .map(|(data, _)| data.as_ref().to_vec())
+            .map_err(|error| Self::failure(Stage::Read, error.code()))
+    }
+
+    fn write(&self, service: &str, account: &str, value: &[u8]) -> Result<(), KeychainError> {
+        let keychain = Self::user_keychain()?;
+        match keychain.find_generic_password(service, account) {
+            // Modify only this exact item, preserving its existing ACL.
+            Ok((_, mut item)) => item.set_password(value),
+            // SecKeychainAddGenericPassword creates the standard macOS ACL:
+            // the creating app is trusted for sensitive operations; other apps
+            // need the user's authorization. Never grant broad access or sync.
+            Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => {
+                keychain.add_generic_password(service, account, value)
             }
+            // Never replace an inaccessible item or search other keychains.
+            Err(error) => {
+                return Err(KeychainError::Unavailable {
+                    stage: Stage::ReadBeforeWrite,
+                    status: error.code(),
+                });
+            }
+        }
+        .map_err(|error| KeychainError::Unavailable {
+            stage: Stage::AddOrUpdate,
+            status: error.code(),
         })
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<(), KeychainError> {
-        use security_framework::passwords::delete_generic_password;
-
-        delete_generic_password(service, account).map_err(|error| {
-            if error.code() == ERR_SEC_ITEM_NOT_FOUND {
-                KeychainError::NotFound
-            } else {
-                KeychainError::Unavailable
-            }
-        })
+        use core_foundation::base::TCFType;
+        use security_framework_sys::keychain_item::SecKeychainItemDelete;
+        let keychain = Self::user_keychain()?;
+        let (_, item) = keychain
+            .find_generic_password(service, account)
+            .map_err(|error| Self::failure(Stage::Delete, error.code()))?;
+        // The safe wrapper discards OSStatus. The referenced item stays alive
+        // for the duration of this call and belongs to the exact user keychain.
+        let status = unsafe { SecKeychainItemDelete(item.as_concrete_TypeRef()) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Self::failure(Stage::Delete, status))
+        }
     }
+}
+
+/// Debug-only, synthetic Keychain probe. Never uses the normal service or
+/// account, never loads the user's data, and cleans up its unique fake item.
+#[cfg(debug_assertions)]
+pub fn run_keychain_self_test(output: &std::path::Path) -> std::io::Result<()> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut report = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(output)?;
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| std::io::Error::other("random unavailable"))?;
+    let service = format!(
+        "com.alexbeketov.gcalendar.synthetic-probe.{}",
+        nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let account = "synthetic-only";
+    let value = b"synthetic-nonsecret";
+    let keychain = SystemGenericPasswordKeychain;
+
+    fn error_status(error: KeychainError) -> (&'static str, i32) {
+        match error {
+            KeychainError::NotFound => ("notFound", ERR_SEC_ITEM_NOT_FOUND),
+            KeychainError::Unavailable { stage, status } => (stage.as_str(), status),
+        }
+    }
+
+    match keychain.write(&service, account, value) {
+        Err(error) => {
+            let (stage, status) = error_status(error);
+            writeln!(report, "write stage={stage} status={status}")?;
+        }
+        Ok(()) => {
+            // Complete cleanup before any file I/O can fail.
+            let read = keychain.read(&service, account);
+            let mut deleted = keychain.delete(&service, account);
+            if deleted.is_err() {
+                deleted = keychain.delete(&service, account);
+            }
+            writeln!(report, "write status=0")?;
+            match read {
+                Ok(data) => writeln!(report, "read status=0 matched={}", data == value)?,
+                Err(error) => {
+                    let (stage, status) = error_status(error);
+                    writeln!(report, "read stage={stage} status={status}")?;
+                }
+            }
+            let removed = matches!(
+                keychain.read(&service, account),
+                Err(KeychainError::NotFound)
+            );
+            match deleted {
+                Ok(()) | Err(KeychainError::NotFound) => {
+                    writeln!(report, "cleanup status=0 absent={removed}")?
+                }
+                Err(error) => {
+                    let (stage, status) = error_status(error);
+                    writeln!(report, "cleanup stage={stage} status={status}")?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writable Rust Keychain adapter: no key in the Swift service can be changed.
 pub struct GoogleKeychainSecretStore {
     keychain: Arc<dyn GenericPasswordKeychain>,
+    diagnostics: Option<Arc<DiagnosticsLogger>>,
 }
 
 impl Default for GoogleKeychainSecretStore {
     fn default() -> Self {
         Self {
             keychain: Arc::new(SystemGenericPasswordKeychain),
+            diagnostics: None,
         }
     }
 }
 
 impl GoogleKeychainSecretStore {
+    pub(crate) fn with_diagnostics(diagnostics: Option<Arc<DiagnosticsLogger>>) -> Self {
+        Self {
+            diagnostics,
+            ..Self::default()
+        }
+    }
+
+    fn report_failure(&self, account: &str, error: KeychainError) -> GoogleCredentialStoreError {
+        if let (Some(logger), KeychainError::Unavailable { stage, status }) =
+            (&self.diagnostics, error)
+        {
+            let item = match account {
+                CONFIGURATION_ACCOUNT => KeychainItemKind::Configuration,
+                CREDENTIAL_ACCOUNT => KeychainItemKind::Credential,
+                account if account.starts_with("profile.") => KeychainItemKind::ArchivedProfile,
+                _ => KeychainItemKind::Other,
+            };
+            logger.record_keychain_failure(KeychainDiagnosticFailure {
+                stage,
+                item,
+                status,
+            });
+        }
+        GoogleCredentialStoreError::Unavailable
+    }
+
     #[cfg(test)]
     fn with_keychain(keychain: impl GenericPasswordKeychain + 'static) -> Self {
         Self {
             keychain: Arc::new(keychain),
+            diagnostics: None,
         }
     }
 }
@@ -177,7 +293,7 @@ impl SecretStoring for GoogleKeychainSecretStore {
         match self.keychain.read(RUST_GOOGLE_KEYCHAIN_SERVICE, account) {
             Ok(value) => Ok(Some(value)),
             Err(KeychainError::NotFound) => Ok(None),
-            Err(KeychainError::Unavailable) => Err(GoogleCredentialStoreError::Unavailable),
+            Err(error) => Err(self.report_failure(account, error)),
         }
     }
 
@@ -186,10 +302,10 @@ impl SecretStoring for GoogleKeychainSecretStore {
             Some(value) => self
                 .keychain
                 .write(RUST_GOOGLE_KEYCHAIN_SERVICE, account, value)
-                .map_err(|_| GoogleCredentialStoreError::Unavailable),
+                .map_err(|error| self.report_failure(account, error)),
             None => match self.keychain.delete(RUST_GOOGLE_KEYCHAIN_SERVICE, account) {
                 Ok(()) | Err(KeychainError::NotFound) => Ok(()),
-                Err(KeychainError::Unavailable) => Err(GoogleCredentialStoreError::Unavailable),
+                Err(error) => Err(self.report_failure(account, error)),
             },
         }
     }
@@ -389,6 +505,65 @@ impl GoogleOAuthProfile {
 pub struct GoogleAuthorizationPersistence;
 
 impl GoogleAuthorizationPersistence {
+    /// Only explicit imports of the application's own desktop OAuth client
+    /// are accepted. An existing account or different stored secret is never
+    /// replaced. This preflight is read-only and can be repeated after login.
+    pub fn can_import_same_client(
+        configuration: &GoogleOAuthClientConfiguration,
+        bundled: &GoogleOAuthClientConfiguration,
+        secrets: &dyn SecretStoring,
+    ) -> Result<(), GoogleCredentialStoreError> {
+        if configuration.client_id() != bundled.client_id()
+            || configuration
+                .client_secret()
+                .is_none_or(|value| value.trim().is_empty())
+            || load_credential(secrets)?.is_some()
+        {
+            return Err(GoogleCredentialStoreError::Authentication);
+        }
+        if let Some(stored) = load_configuration(secrets)? {
+            if stored != *configuration
+                && !(stored.client_id() == configuration.client_id()
+                    && stored.client_secret().is_none())
+            {
+                return Err(GoogleCredentialStoreError::Authentication);
+            }
+        }
+        Ok(())
+    }
+
+    /// Called only after a successful authorization-code exchange and subject
+    /// verification. Re-check the storage before writing; if credential
+    /// storage fails, attempt to restore the previous configuration.
+    pub fn save_imported_same_client(
+        configuration: &GoogleOAuthClientConfiguration,
+        bundled: &GoogleOAuthClientConfiguration,
+        credential: &GoogleOAuthCredential,
+        secrets: &dyn SecretStoring,
+    ) -> Result<(), GoogleCredentialStoreError> {
+        if !credential.validate_for(configuration) {
+            return Err(GoogleCredentialStoreError::Authentication);
+        }
+        Self::can_import_same_client(configuration, bundled, secrets)?;
+        let credential_bytes = encode_credential(credential)?;
+        let configuration_bytes = serde_json::to_vec(
+            &StoredOAuthClientConfiguration::from_configuration(configuration),
+        )
+        .map_err(|_| GoogleCredentialStoreError::Authentication)?;
+        let previous = secrets.read(CONFIGURATION_ACCOUNT)?;
+        let changed = load_configuration(secrets)?.as_ref() != Some(configuration);
+        if changed {
+            secrets.write(CONFIGURATION_ACCOUNT, Some(&configuration_bytes))?;
+        }
+        if let Err(error) = secrets.write(CREDENTIAL_ACCOUNT, Some(&credential_bytes)) {
+            if changed {
+                secrets.write(CONFIGURATION_ACCOUNT, previous.as_deref())?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Save a newly authorized account or reauthentication for an archived
     /// account. The active credential changes only when its immutable account
     /// identity still matches the profile being recovered.
@@ -584,15 +759,15 @@ fn read_configuration(
 #[cfg(test)]
 mod tests {
     use super::{
-        CONFIGURATION_ACCOUNT, CREDENTIAL_ACCOUNT, GOOGLE_KEYCHAIN_SERVICE,
+        CONFIGURATION_ACCOUNT, CREDENTIAL_ACCOUNT, DiagnosticsLogger, GOOGLE_KEYCHAIN_SERVICE,
         GenericPasswordKeychain, GoogleAuthorizationPersistence, GoogleCredentialStoreError,
         GoogleKeychainSecretStore, GoogleOAuthCredential, GoogleOAuthProfile, KeychainError,
-        MemorySecretStore, SecretStoring, account_namespace, load_configuration, load_credential,
-        store_configuration,
+        MemorySecretStore, SecretStoring, Stage, account_namespace, load_configuration,
+        load_credential, store_configuration,
     };
     use crate::google_oauth::{GOOGLE_AUTH_URI, GOOGLE_TOKEN_URI, GoogleOAuthClientConfiguration};
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     const CLIENT_ID: &str = "synthetic.apps.googleusercontent.com";
 
@@ -788,6 +963,173 @@ mod tests {
         let parsed: GoogleOAuthCredential = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.granted_scopes.len(), 4);
         assert!(parsed.validate_for(&configuration()));
+    }
+
+    #[test]
+    fn explicit_same_client_import_can_upgrade_legacy_configuration_only_after_authorization() {
+        let secrets = MemorySecretStore::default();
+        let bundled = configuration();
+        store_configuration(&bundled, &secrets).unwrap();
+        let imported = imported_configuration_for(CLIENT_ID, "synthetic-secret");
+        let verified = credential("verified-subject", "verified-refresh");
+
+        assert!(
+            GoogleAuthorizationPersistence::can_import_same_client(&imported, &bundled, &secrets)
+                .is_ok()
+        );
+        assert_eq!(load_configuration(&secrets).unwrap(), Some(bundled.clone()));
+        assert_eq!(load_credential(&secrets).unwrap(), None);
+
+        GoogleAuthorizationPersistence::save_imported_same_client(
+            &imported, &bundled, &verified, &secrets,
+        )
+        .unwrap();
+        assert_eq!(load_configuration(&secrets).unwrap(), Some(imported));
+        assert_eq!(load_credential(&secrets).unwrap(), Some(verified));
+    }
+
+    fn imported_configuration_for(client_id: &str, secret: &str) -> GoogleOAuthClientConfiguration {
+        GoogleOAuthClientConfiguration::imported(
+            &serde_json::to_vec(&serde_json::json!({
+                "installed": {
+                    "client_id": client_id,
+                    "client_secret": secret,
+                    "auth_uri": GOOGLE_AUTH_URI,
+                    "token_uri": GOOGLE_TOKEN_URI,
+                    "redirect_uris": ["http://localhost"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn explicit_import_rolls_back_configuration_when_credential_write_fails() {
+        struct FailCredentialWrite(MemorySecretStore);
+        impl SecretStoring for FailCredentialWrite {
+            fn read(&self, account: &str) -> Result<Option<Vec<u8>>, GoogleCredentialStoreError> {
+                self.0.read(account)
+            }
+            fn write(
+                &self,
+                account: &str,
+                value: Option<&[u8]>,
+            ) -> Result<(), GoogleCredentialStoreError> {
+                if account == CREDENTIAL_ACCOUNT && value.is_some() {
+                    return Err(GoogleCredentialStoreError::Unavailable);
+                }
+                self.0.write(account, value)
+            }
+        }
+        let bundled = configuration();
+        let imported = imported_configuration_for(CLIENT_ID, "synthetic-secret");
+        let verified = credential("verified-subject", "verified-refresh");
+        for has_previous in [false, true] {
+            let secrets = FailCredentialWrite(MemorySecretStore::default());
+            if has_previous {
+                store_configuration(&bundled, &secrets).unwrap();
+            }
+            let previous = secrets.read(CONFIGURATION_ACCOUNT).unwrap();
+            assert_eq!(
+                GoogleAuthorizationPersistence::save_imported_same_client(
+                    &imported, &bundled, &verified, &secrets
+                ),
+                Err(GoogleCredentialStoreError::Unavailable)
+            );
+            assert_eq!(secrets.read(CONFIGURATION_ACCOUNT).unwrap(), previous);
+            assert_eq!(load_credential(&secrets).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn keychain_failure_diagnostics_are_only_fixed_stage_item_kind_and_numeric_status() {
+        let path = std::env::temp_dir().join(format!(
+            "g-calendar-keychain-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let logger = Arc::new(DiagnosticsLogger::new(&path, true).unwrap());
+        let store = GoogleKeychainSecretStore::with_diagnostics(Some(Arc::clone(&logger)));
+        let failure = KeychainError::Unavailable {
+            stage: Stage::AddOrUpdate,
+            status: -34018,
+        };
+        assert_eq!(
+            store.report_failure("profile.SYNTHETIC-PRIVATE-IDENTIFIER", failure),
+            GoogleCredentialStoreError::Unavailable
+        );
+        logger.flush().unwrap();
+        let records = std::fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<String>();
+        let value: serde_json::Value = serde_json::from_str(records.trim()).unwrap();
+        assert_eq!(value["event"], "keychainFailed");
+        assert_eq!(value["keychainStage"], "addOrUpdate");
+        assert_eq!(value["itemKind"], "archivedProfile");
+        assert_eq!(value["osStatus"], -34018);
+        assert!(value.as_object().unwrap().keys().all(|key| {
+            [
+                "time",
+                "event",
+                "outcome",
+                "keychainStage",
+                "itemKind",
+                "osStatus",
+            ]
+            .contains(&key.as_str())
+        }));
+        assert!(!records.contains("SYNTHETIC-PRIVATE-IDENTIFIER"));
+        drop(store);
+        drop(logger);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn explicit_import_rejects_existing_credentials_other_clients_and_conflicting_secrets() {
+        let secrets = MemorySecretStore::default();
+        let bundled = configuration();
+        store_configuration(&bundled, &secrets).unwrap();
+        let imported = imported_configuration_for(CLIENT_ID, "synthetic-secret");
+        let other_client =
+            imported_configuration_for("other.apps.googleusercontent.com", "synthetic-secret");
+        let empty_secret = imported_configuration_for(CLIENT_ID, "");
+        let verified = credential("verified-subject", "verified-refresh");
+
+        for invalid in [&other_client, &empty_secret] {
+            assert!(
+                GoogleAuthorizationPersistence::can_import_same_client(invalid, &bundled, &secrets)
+                    .is_err()
+            );
+        }
+        let existing = credential("old-subject", "old-refresh");
+        GoogleAuthorizationPersistence::save(&bundled, &existing, None, &secrets).unwrap();
+        assert!(
+            GoogleAuthorizationPersistence::save_imported_same_client(
+                &imported, &bundled, &verified, &secrets
+            )
+            .is_err()
+        );
+        assert_eq!(load_credential(&secrets).unwrap(), Some(existing));
+        assert_eq!(load_configuration(&secrets).unwrap(), Some(bundled.clone()));
+        secrets.write(CREDENTIAL_ACCOUNT, None).unwrap();
+        let existing_configuration = imported_configuration_for(CLIENT_ID, "existing-secret");
+        store_configuration(&existing_configuration, &secrets).unwrap();
+        assert!(
+            GoogleAuthorizationPersistence::save_imported_same_client(
+                &imported, &bundled, &verified, &secrets
+            )
+            .is_err()
+        );
+        assert_eq!(
+            load_configuration(&secrets).unwrap(),
+            Some(existing_configuration)
+        );
+        assert_eq!(load_credential(&secrets).unwrap(), None);
     }
 
     #[test]

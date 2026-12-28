@@ -28,6 +28,7 @@ pub enum DiagnosticEvent {
     RequestStarted,
     RequestFinished,
     OAuthFailed,
+    KeychainFailed,
     MutationStarted,
     MutationFinished,
     UiStall,
@@ -41,6 +42,7 @@ impl DiagnosticEvent {
             Self::RequestStarted => "requestStarted",
             Self::RequestFinished => "requestFinished",
             Self::OAuthFailed => "oauthFailed",
+            Self::KeychainFailed => "keychainFailed",
             Self::MutationStarted => "mutationStarted",
             Self::MutationFinished => "mutationFinished",
             Self::UiStall => "uiStall",
@@ -147,6 +149,54 @@ pub struct OAuthDiagnosticFailure {
     pub reason: OAuthDiagnosticReason,
 }
 
+/// A fixed Keychain operation phase; never store the item or service name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeychainDiagnosticStage {
+    OpenUserKeychain,
+    Read,
+    ReadBeforeWrite,
+    AddOrUpdate,
+    Delete,
+}
+
+impl KeychainDiagnosticStage {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenUserKeychain => "openUserKeychain",
+            Self::Read => "read",
+            Self::ReadBeforeWrite => "readBeforeWrite",
+            Self::AddOrUpdate => "addOrUpdate",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeychainItemKind {
+    Configuration,
+    Credential,
+    ArchivedProfile,
+    Other,
+}
+
+impl KeychainItemKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Configuration => "configuration",
+            Self::Credential => "credential",
+            Self::ArchivedProfile => "archivedProfile",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeychainDiagnosticFailure {
+    pub stage: KeychainDiagnosticStage,
+    pub item: KeychainItemKind,
+    pub status: i32,
+}
+
 /// Injectable time source for deterministic retention and rotation tests.
 pub trait DiagnosticsClock: Send + Sync + 'static {
     fn now(&self) -> SystemTime;
@@ -208,6 +258,7 @@ struct QueuedRecord {
     outcome: Option<DiagnosticOutcome>,
     duration_ms: Option<i64>,
     oauth_failure: Option<OAuthDiagnosticFailure>,
+    keychain_failure: Option<KeychainDiagnosticFailure>,
 }
 
 /// Bounded, asynchronous local diagnostics writer.
@@ -323,7 +374,7 @@ impl DiagnosticsLogger {
         outcome: Option<DiagnosticOutcome>,
         duration_ms: Option<i64>,
     ) -> bool {
-        self.record_inner(event, operation, outcome, duration_ms, None)
+        self.record_inner(event, operation, outcome, duration_ms, None, None)
     }
 
     pub fn record_oauth_failure(&self, failure: OAuthDiagnosticFailure) -> bool {
@@ -331,6 +382,18 @@ impl DiagnosticsLogger {
             DiagnosticEvent::OAuthFailed,
             None,
             Some(DiagnosticOutcome::Failure),
+            None,
+            Some(failure),
+            None,
+        )
+    }
+
+    pub fn record_keychain_failure(&self, failure: KeychainDiagnosticFailure) -> bool {
+        self.record_inner(
+            DiagnosticEvent::KeychainFailed,
+            None,
+            Some(DiagnosticOutcome::Failure),
+            None,
             None,
             Some(failure),
         )
@@ -343,6 +406,7 @@ impl DiagnosticsLogger {
         outcome: Option<DiagnosticOutcome>,
         duration_ms: Option<i64>,
         oauth_failure: Option<OAuthDiagnosticFailure>,
+        keychain_failure: Option<KeychainDiagnosticFailure>,
     ) -> bool {
         let generation = {
             let state = lock(&self.shared.state);
@@ -359,6 +423,7 @@ impl DiagnosticsLogger {
             outcome,
             duration_ms: duration_ms.map(|value| value.max(0)),
             oauth_failure,
+            keychain_failure,
         };
 
         let mut queue = lock(&self.shared.queue);
@@ -580,6 +645,17 @@ fn encode_record(record: &QueuedRecord) -> io::Result<Vec<u8>> {
         if let Some(status) = failure.status.filter(|status| (100..=599).contains(status)) {
             object.insert("httpStatus".to_owned(), Value::Number(status.into()));
         }
+    }
+    if let Some(failure) = record.keychain_failure {
+        object.insert(
+            "keychainStage".to_owned(),
+            Value::String(failure.stage.as_str().to_owned()),
+        );
+        object.insert(
+            "itemKind".to_owned(),
+            Value::String(failure.item.as_str().to_owned()),
+        );
+        object.insert("osStatus".to_owned(), Value::Number(failure.status.into()));
     }
     let mut bytes = serde_json::to_vec(&Value::Object(object))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not encode log entry"))?;

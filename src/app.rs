@@ -783,6 +783,7 @@ pub struct CalendarApp {
     secrets: Arc<dyn SecretStoring>,
     http: Arc<dyn GoogleHttpClient>,
     configuration: Option<GoogleOAuthClientConfiguration>,
+    importing_oauth_configuration: bool,
     credential: Option<GoogleOAuthCredential>,
     identity: Option<String>,
     status: WorkspaceUiStatus,
@@ -1210,6 +1211,16 @@ impl CalendarApp {
         creation_context: &eframe::CreationContext<'_>,
         startup_check: bool,
     ) -> Self {
+        Self::new_with_oauth_configuration(creation_context, startup_check, None)
+    }
+
+    /// The caller explicitly selected a desktop OAuth JSON file for repair.
+    /// This does not persist the configuration or begin authorization.
+    pub fn new_with_oauth_configuration(
+        creation_context: &eframe::CreationContext<'_>,
+        startup_check: bool,
+        imported: Option<GoogleOAuthClientConfiguration>,
+    ) -> Self {
         if crate::runtime_paths::prepare_rust_support_root().is_err() {
             if startup_check {
                 eprintln!("g-calendar startup check: local-storage-unavailable");
@@ -1260,7 +1271,9 @@ impl CalendarApp {
         }
 
         let (sender, receiver) = mpsc::channel();
-        let secrets: Arc<dyn SecretStoring> = Arc::new(GoogleKeychainSecretStore::default());
+        let secrets: Arc<dyn SecretStoring> = Arc::new(
+            GoogleKeychainSecretStore::with_diagnostics(diagnostics.as_ref().map(Arc::clone)),
+        );
         let base_http: Arc<dyn GoogleHttpClient> = Arc::new(GoogleURLSessionHTTPClient::new());
         let http: Arc<dyn GoogleHttpClient> = match &diagnostics {
             Some(logger) => Arc::new(DiagnosticGoogleHttpClient::new(
@@ -1281,7 +1294,7 @@ impl CalendarApp {
             Ok(None)
         };
         let saved_profile_unavailable = saved_profile.is_err();
-        let (configuration, credential, borrowed_legacy) = match saved_profile {
+        let (mut configuration, credential, borrowed_legacy) = match saved_profile {
             Ok(Some((profile, borrowed))) => (
                 Some(profile.configuration),
                 Some(profile.credential),
@@ -1295,6 +1308,27 @@ impl CalendarApp {
                 None,
                 false,
             ),
+        };
+        let import_requested = imported.is_some();
+        let importing_oauth_configuration = if let Some(imported) = imported {
+            let allowed = !startup_check
+                && active_transport == GoogleTransportKind::Rest
+                && credential.is_none()
+                && !saved_profile_unavailable
+                && bundled_configuration().is_some_and(|bundled| {
+                    GoogleAuthorizationPersistence::can_import_same_client(
+                        &imported,
+                        &bundled,
+                        secrets.as_ref(),
+                    )
+                    .is_ok()
+                });
+            if allowed {
+                configuration = Some(imported);
+            }
+            allowed
+        } else {
+            false
         };
         let rest_identity = credential
             .as_ref()
@@ -1393,7 +1427,11 @@ impl CalendarApp {
                 && !startup_check
                 && !startup_preferences_completed,
         );
-        product_ui.set_onboarding_status(if saved_profile_unavailable {
+        product_ui.set_onboarding_status(if importing_oauth_configuration {
+            "Конфигурация Google подготовлена. Будет сохранена только после успешного входа."
+        } else if import_requested {
+            "Импорт конфигурации отклонён. Сохранённое подключение не изменено."
+        } else if saved_profile_unavailable {
             "Не удалось прочитать сохранённый вход. Разрешите чтение в Связке ключей или войдите в Календарь."
         } else if configuration.is_some() {
             "После входа загрузим ваши календари и задачи."
@@ -1401,7 +1439,9 @@ impl CalendarApp {
             "Не удалось подготовить безопасную конфигурацию Google OAuth."
         });
         product_ui.set_sign_in_available(
-            active_transport == GoogleTransportKind::Rest && configuration.is_some(),
+            active_transport == GoogleTransportKind::Rest
+                && configuration.is_some()
+                && (!import_requested || importing_oauth_configuration),
         );
         let transport_status = match transport_setup_error {
             Some(error) => error.message(),
@@ -1544,6 +1584,7 @@ impl CalendarApp {
             secrets,
             http,
             configuration,
+            importing_oauth_configuration,
             credential,
             identity,
             status,
@@ -1689,6 +1730,7 @@ impl CalendarApp {
             secrets: Arc::new(crate::google_credentials::MemorySecretStore::default()),
             http: Arc::new(DisabledDemoGoogleHttp),
             configuration: None,
+            importing_oauth_configuration: false,
             credential: None,
             identity: None,
             status: WorkspaceUiStatus::Demo,
@@ -1930,22 +1972,34 @@ impl CalendarApp {
                                 .and_then(|session| {
                                     let session = session
                                         .ok_or(GoogleCredentialStoreError::Authentication)?;
-                                    ensure_configuration(&configuration, self.secrets.as_ref())
-                                        .and_then(|()| {
-                                            GoogleAuthorizationPersistence::save(
-                                                &configuration,
-                                                &credential,
-                                                None,
-                                                self.secrets.as_ref(),
-                                            )
-                                        })
-                                        .map(|()| session)
+                                    let saved = if self.importing_oauth_configuration {
+                                        let bundled = bundled_configuration()
+                                            .ok_or(GoogleCredentialStoreError::Authentication)?;
+                                        GoogleAuthorizationPersistence::save_imported_same_client(
+                                            &configuration,
+                                            &bundled,
+                                            &credential,
+                                            self.secrets.as_ref(),
+                                        )
+                                    } else {
+                                        ensure_configuration(&configuration, self.secrets.as_ref())
+                                            .and_then(|()| {
+                                                GoogleAuthorizationPersistence::save(
+                                                    &configuration,
+                                                    &credential,
+                                                    None,
+                                                    self.secrets.as_ref(),
+                                                )
+                                            })
+                                    };
+                                    saved.map(|()| session)
                                 });
                             match persisted {
                                 Ok(session) => {
                                     self.active_transport = GoogleTransportKind::Rest;
                                     self.identity = Some(session.mutation_namespace.clone());
                                     self.configuration = Some(configuration);
+                                    self.importing_oauth_configuration = false;
                                     self.credential = Some(credential);
                                     self.transport_session = Some(session);
                                     self.product_ui.set_google_account_avatar(None);
@@ -10388,6 +10442,7 @@ mod tests {
             secrets: std::sync::Arc::new(crate::google_credentials::MemorySecretStore::default()),
             http: std::sync::Arc::new(UnusedGoogleHttp),
             configuration: None,
+            importing_oauth_configuration: false,
             credential: None,
             identity: None,
             status: WorkspaceUiStatus::Ready,

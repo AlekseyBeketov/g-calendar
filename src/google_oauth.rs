@@ -91,6 +91,24 @@ impl GoogleOAuthClientConfiguration {
         })
     }
 
+    /// Explicit local import only. Do not search for credentials or expose
+    /// file contents/path in an error. Read at most the existing parser limit.
+    pub fn imported_from_file(path: &std::path::Path) -> Result<Self, GoogleOAuthError> {
+        use std::io::Read;
+        let file = std::fs::File::open(path).map_err(|_| GoogleOAuthError::InvalidConfiguration)?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| GoogleOAuthError::InvalidConfiguration)?;
+        if !metadata.is_file() || metadata.len() > MAX_IMPORTED_CONFIGURATION_BYTES as u64 {
+            return Err(GoogleOAuthError::InvalidConfiguration);
+        }
+        let mut data = Vec::new();
+        file.take(MAX_IMPORTED_CONFIGURATION_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| GoogleOAuthError::InvalidConfiguration)?;
+        Self::imported(&data)
+    }
+
     pub fn imported(data: &[u8]) -> Result<Self, GoogleOAuthError> {
         if data.len() > MAX_IMPORTED_CONFIGURATION_BYTES {
             return Err(GoogleOAuthError::InvalidConfiguration);

@@ -53,6 +53,33 @@ fn launch_mode(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Launc
     }
 }
 
+/// Parse an explicit import path without reading it in synthetic launch modes.
+fn oauth_config_path(arguments: &[std::ffi::OsString]) -> Result<Option<std::path::PathBuf>, ()> {
+    let mut path = None;
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let value = if argument == "--oauth-config" {
+            let next = arguments.next().ok_or(())?;
+            if next.is_empty() || next.to_string_lossy().starts_with("--") {
+                return Err(());
+            }
+            Some(std::path::PathBuf::from(next))
+        } else {
+            argument
+                .to_str()
+                .and_then(|arg| arg.strip_prefix("--oauth-config="))
+                .map(std::path::PathBuf::from)
+        };
+        if let Some(value) = value {
+            if path.is_some() || !value.is_absolute() {
+                return Err(());
+            }
+            path = Some(value);
+        }
+    }
+    Ok(path)
+}
+
 #[cfg(target_vendor = "apple")]
 struct DesktopShell {
     app: g_calendar::CalendarApp,
@@ -132,6 +159,30 @@ fn calendar_viewport(
 fn main() -> eframe::Result {
     use g_calendar::CalendarApp;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .iter()
+        .any(|arg| arg.to_string_lossy().starts_with("--keychain-self-test"))
+    {
+        #[cfg(debug_assertions)]
+        if let [argument] = args.as_slice()
+            && let Some(path) = argument
+                .to_str()
+                .and_then(|value| value.strip_prefix("--keychain-self-test="))
+            && std::path::Path::new(path).is_absolute()
+        {
+            if g_calendar::google_credentials::run_keychain_self_test(std::path::Path::new(path))
+                .is_ok()
+            {
+                return Ok(());
+            }
+            eprintln!("g-calendar synthetic Keychain probe failed");
+            std::process::exit(1);
+        }
+        eprintln!(
+            "g-calendar synthetic Keychain probe requires a debug build and one absolute output path"
+        );
+        std::process::exit(2);
+    }
     match notification_probe::parse_args(&args) {
         Ok(None) => {}
         Ok(Some(stage)) => {
@@ -154,7 +205,32 @@ fn main() -> eframe::Result {
         println!("UPDATER_STATUS available (not started)");
         return Ok(());
     }
-    let mode = launch_mode(args);
+    let mode = launch_mode(args.clone());
+    let imported_oauth_configuration = match oauth_config_path(&args) {
+        Ok(None) => None,
+        Ok(Some(path))
+            if mode
+                == (LaunchMode::Working {
+                    startup_check: false,
+                }) =>
+        {
+            match g_calendar::google_oauth::GoogleOAuthClientConfiguration::imported_from_file(
+                &path,
+            ) {
+                Ok(configuration) => Some(configuration),
+                Err(_) => {
+                    eprintln!("g-calendar: invalid OAuth configuration");
+                    std::process::exit(2);
+                }
+            }
+        }
+        _ => {
+            eprintln!(
+                "g-calendar: OAuth configuration import requires a single absolute path and normal launch mode"
+            );
+            std::process::exit(2);
+        }
+    };
     let native_lifecycle = mode == LaunchMode::DemoNativeLifecycle;
     let capture_options = match mode {
         LaunchMode::VisualDemo(options) => Some(options),
@@ -177,9 +253,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |creation_context| {
             let app = match mode {
-                LaunchMode::Working { startup_check } => {
-                    CalendarApp::new_with_startup_check(creation_context, startup_check)
-                }
+                LaunchMode::Working { startup_check } => CalendarApp::new_with_oauth_configuration(
+                    creation_context,
+                    startup_check,
+                    imported_oauth_configuration,
+                ),
                 LaunchMode::Demo | LaunchMode::DemoNativeLifecycle => {
                     CalendarApp::new_demo(creation_context)
                 }
@@ -226,6 +304,26 @@ fn main() -> eframe::Result {
 mod tests {
     use super::{LaunchMode, launch_mode};
     use std::ffi::OsString;
+
+    #[test]
+    fn explicit_oauth_config_path_requires_one_absolute_file() {
+        let parse = |arguments: &[&str]| {
+            super::oauth_config_path(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+        };
+        assert_eq!(parse(&[]), Ok(None));
+        assert_eq!(
+            parse(&["--oauth-config=/tmp/example.json"]),
+            Ok(Some("/tmp/example.json".into()))
+        );
+        assert_eq!(
+            parse(&["--oauth-config", "/tmp/example.json"]),
+            Ok(Some("/tmp/example.json".into()))
+        );
+        assert!(parse(&["--oauth-config"]).is_err());
+        assert!(parse(&["--oauth-config=relative.json"]).is_err());
+        assert!(parse(&["--oauth-config", "--demo"]).is_err());
+        assert!(parse(&["--oauth-config=/tmp/a", "--oauth-config=/tmp/b"]).is_err());
+    }
 
     #[test]
     fn capture_is_always_synthetic_even_with_account_flags() {
