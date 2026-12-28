@@ -21,6 +21,20 @@ impl TaskSortMode {
             Self::Title => "Название",
         }
     }
+
+    pub fn allows_reorder(self) -> bool {
+        self != Self::Title
+    }
+
+    /// Date order allows manual ordering of siblings with exactly the same
+    /// deadline, including undated tasks. A drag must not change the date.
+    pub fn allows_due_pair(self, source: Option<DateOnly>, target: Option<DateOnly>) -> bool {
+        match self {
+            Self::Manual => true,
+            Self::Date => source == target,
+            Self::Title => false,
+        }
+    }
 }
 
 /// A sparse chronological group used by the task list presentation.
@@ -249,8 +263,10 @@ fn ordered_indices(tasks: &[GoogleTask], indices: &[usize], mode: TaskSortMode) 
         let left_task = &tasks[*left];
         let right_task = &tasks[*right];
         compare_due(left_task.due, right_task.due)
-            .then_with(|| left_task.id.cmp(&right_task.id))
             .then_with(|| left_task.task_list_id.cmp(&right_task.task_list_id))
+            .then_with(|| left_task.parent.cmp(&right_task.parent))
+            .then_with(|| left_task.position.cmp(&right_task.position))
+            .then_with(|| left_task.id.cmp(&right_task.id))
             .then_with(|| left.cmp(right))
     });
     ordered
@@ -730,6 +746,107 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "b"]
         );
+    }
+
+    #[test]
+    fn date_sort_uses_manual_position_only_within_the_same_deadline() {
+        let tasks = [
+            task(
+                "z-first",
+                "a",
+                Some("100"),
+                None,
+                "First",
+                Some("2026-10-12"),
+                false,
+                false,
+            ),
+            task(
+                "a-second",
+                "a",
+                Some("200"),
+                None,
+                "Second",
+                Some("2026-10-12"),
+                false,
+                false,
+            ),
+            task(
+                "other-day",
+                "a",
+                Some("010"),
+                None,
+                "Tomorrow",
+                Some("2026-10-13"),
+                false,
+                false,
+            ),
+            task(
+                "z-undated",
+                "a",
+                Some("300"),
+                None,
+                "Undated 1",
+                None,
+                false,
+                false,
+            ),
+            task(
+                "a-undated",
+                "a",
+                Some("400"),
+                None,
+                "Undated 2",
+                None,
+                false,
+                false,
+            ),
+            task(
+                "done",
+                "a",
+                Some("001"),
+                None,
+                "Done",
+                Some("2026-10-12"),
+                true,
+                false,
+            ),
+        ];
+        let ids = |tasks: &[GoogleTask]| {
+            TaskOrdering::sorted(tasks, TaskSortMode::Date)
+                .into_iter()
+                .map(|task| task.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&tasks),
+            [
+                "z-first",
+                "a-second",
+                "other-day",
+                "z-undated",
+                "a-undated",
+                "done"
+            ]
+        );
+
+        // Model the verified Google move: only the position, never the deadline, changes.
+        let mut reordered = tasks.clone();
+        reordered[1].position = Some("050".to_owned());
+        reordered[4].position = Some("250".to_owned());
+        assert_eq!(
+            ids(&reordered),
+            [
+                "a-second",
+                "z-first",
+                "other-day",
+                "a-undated",
+                "z-undated",
+                "done"
+            ]
+        );
+        assert_eq!(reordered[1].due, tasks[1].due);
+        assert_eq!(reordered[4].due, tasks[4].due);
     }
 
     #[cfg(target_vendor = "apple")]

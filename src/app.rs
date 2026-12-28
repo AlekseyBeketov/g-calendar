@@ -81,7 +81,7 @@ use crate::shortcut_preferences::{
 };
 use crate::snapshot_reducer::{self, VerifiedMutation};
 use crate::snapshot_store::{FileSnapshotStore, MemorySnapshotStore, SnapshotStoring};
-use crate::task_ordering::TaskOrdering;
+use crate::task_ordering::{TaskOrdering, TaskSortMode};
 use crate::task_preferences::TaskWorkspacePreferences;
 use crate::task_preferences_store::FileTaskPreferencesStore;
 use crate::ui_dialog;
@@ -6284,11 +6284,14 @@ impl CalendarApp {
             self.feedback = Some("Целевая позиция больше не доступна. Обновите список.".to_owned());
             return;
         };
+        let sort_mode = self
+            .product_ui
+            .task_reorder_sort_mode(&source_task.task_list_id);
         let Some(previous_sibling) =
-            reorder_previous_sibling(&source_task, target_task, &self.snapshot.tasks)
+            reorder_previous_sibling(&source_task, target_task, &self.snapshot.tasks, sort_mode)
         else {
             self.feedback = Some(
-                "Задачу можно переставить только перед незавершённым соседом того же списка."
+                "Задачу можно переставить только перед незавершённым соседом того же списка; в режиме «Дата» сроки должны совпадать."
                     .to_owned(),
             );
             return;
@@ -7269,6 +7272,7 @@ fn reorder_previous_sibling(
     source: &GoogleTask,
     target: &GoogleTask,
     tasks: &[GoogleTask],
+    sort_mode: TaskSortMode,
 ) -> Option<Option<GoogleTask>> {
     if source.selection_identity() == target.selection_identity()
         || source.task_list_id != target.task_list_id
@@ -7277,6 +7281,7 @@ fn reorder_previous_sibling(
         || target.completed
         || source.deleted
         || target.deleted
+        || !sort_mode.allows_due_pair(source.due, target.due)
         || !tasks
             .iter()
             .any(|task| task.selection_identity() == source.selection_identity() && !task.deleted)
@@ -8237,6 +8242,7 @@ mod tests {
         WorkspaceShortcutAction, WorkspaceShortcutBinding, WorkspaceShortcutSettings,
     };
     use crate::snapshot_store::{MemorySnapshotStore, SnapshotStoring};
+    use crate::task_ordering::TaskSortMode;
     use crate::workspace_snapshot::WorkspaceSnapshot;
     use chrono::{DateTime, Datelike, Utc};
     use chrono_tz::Tz;
@@ -9415,6 +9421,44 @@ mod tests {
     }
 
     #[test]
+    fn task_reorder_in_date_mode_accepts_equal_deadlines_only() {
+        let mut first = positioned_task("first", "list-a", "001");
+        let mut moving = positioned_task("moving", "list-a", "003");
+        let mut another_date = positioned_task("other", "list-a", "002");
+        let undated = positioned_task("undated", "list-a", "004");
+        first.due = Some(DateOnly::parse("2026-03-19").unwrap());
+        moving.due = first.due;
+        another_date.due = Some(DateOnly::parse("2026-03-20").unwrap());
+        let tasks = [
+            first.clone(),
+            another_date.clone(),
+            moving.clone(),
+            undated.clone(),
+        ];
+        assert!(matches!(
+            reorder_previous_sibling(&moving, &first, &tasks, TaskSortMode::Date),
+            Some(None)
+        ));
+        assert!(
+            reorder_previous_sibling(&moving, &another_date, &tasks, TaskSortMode::Date).is_none()
+        );
+        assert!(reorder_previous_sibling(&moving, &undated, &tasks, TaskSortMode::Date).is_none());
+        assert!(reorder_previous_sibling(&moving, &first, &tasks, TaskSortMode::Title).is_none());
+        assert!(
+            reorder_previous_sibling(&moving, &another_date, &tasks, TaskSortMode::Manual)
+                .is_some()
+        );
+
+        let undated_second = positioned_task("undated-second", "list-a", "005");
+        let mut tasks = tasks.to_vec();
+        tasks.push(undated_second.clone());
+        assert!(
+            reorder_previous_sibling(&undated_second, &undated, &tasks, TaskSortMode::Date)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn task_reorder_computes_predecessor_and_reduces_only_matching_identity() {
         let moving = positioned_task("same", "list-a", "002");
         let first = positioned_task("first", "list-a", "001");
@@ -9426,9 +9470,11 @@ mod tests {
             last.clone(),
             unrelated.clone(),
         ];
-        let before_first = reorder_previous_sibling(&moving, &first, &tasks).unwrap();
+        let before_first =
+            reorder_previous_sibling(&moving, &first, &tasks, TaskSortMode::Manual).unwrap();
         assert!(before_first.is_none());
-        let before_last = reorder_previous_sibling(&moving, &last, &tasks).unwrap();
+        let before_last =
+            reorder_previous_sibling(&moving, &last, &tasks, TaskSortMode::Manual).unwrap();
         assert_eq!(
             before_last.as_ref().map(|task| task.id.as_str()),
             Some("first")
