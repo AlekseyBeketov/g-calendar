@@ -257,6 +257,10 @@ pub enum ProductIntent {
         identity: TaskSelectionIdentity,
         before: TaskSelectionIdentity,
     },
+    ReorderTaskAfter {
+        identity: TaskSelectionIdentity,
+        after: TaskSelectionIdentity,
+    },
     MoveTaskToBoard {
         identity: TaskSelectionIdentity,
         destination_task_list_id: String,
@@ -324,6 +328,7 @@ pub enum ProductIntent {
 
 #[derive(Clone, Debug)]
 struct TaskDragPayload {
+    visual_index: usize,
     identity: TaskSelectionIdentity,
     parent: Option<String>,
     completed: bool,
@@ -789,16 +794,6 @@ impl ProductUiState {
 
     pub fn task_sort(&self) -> TaskSortMode {
         self.task_preferences.unified_sort_mode()
-    }
-
-    pub(crate) fn task_reorder_sort_mode(&self, list_id: &str) -> TaskSortMode {
-        if self.task_presentation == TaskWorkspacePresentation::Columns
-            || self.selected_task_list_id.is_some()
-        {
-            self.task_preferences.sort_mode(list_id)
-        } else {
-            self.task_preferences.unified_sort_mode()
-        }
     }
 
     pub fn automatic_notification_status(&self) -> &str {
@@ -5068,7 +5063,7 @@ impl ProductUiState {
                                 continue;
                             };
                             let destination_list_id = board.board.id.clone();
-                            let sort_mode = self.task_preferences.sort_mode(&board.board.id);
+                            let sort_mode = self.task_sort();
                             let board_ui = workspace_card(self.palette)
                                 .shadow(egui::Shadow {
                                     offset: [0, 1],
@@ -5165,7 +5160,7 @@ impl ProductUiState {
                                                 .iter()
                                                 .map(|task| (*task).clone())
                                                 .collect::<Vec<_>>(),
-                                            self.task_preferences.sort_mode(&board.board.id),
+                                            sort_mode,
                                         )
                                         .into_iter()
                                         .filter(|task| {
@@ -5177,9 +5172,7 @@ impl ProductUiState {
                                             .max_height((board_height - 82.0).max(72.0))
                                             .auto_shrink([false, false])
                                             .show(ui, |ui| {
-                                                if self.task_preferences.sort_mode(&board.board.id)
-                                                    == TaskSortMode::Date
-                                                {
+                                                if sort_mode == TaskSortMode::Date {
                                                     for (label, tasks) in task_policy::groups(
                                                         &visible,
                                                         local_date(
@@ -5204,10 +5197,13 @@ impl ProductUiState {
                                                                 .strong()
                                                                 .color(color),
                                                         );
-                                                        for task in tasks {
+                                                        for (visual_index, task) in
+                                                            tasks.into_iter().enumerate()
+                                                        {
                                                             show_task_row_with_drag(
                                                                 ui,
                                                                 task,
+                                                                visual_index,
                                                                 self.is_task_favorite(&task.id),
                                                                 environment,
                                                                 sort_mode,
@@ -5218,10 +5214,13 @@ impl ProductUiState {
                                                         }
                                                     }
                                                 } else {
-                                                    for task in &visible {
+                                                    for (visual_index, task) in
+                                                        visible.iter().enumerate()
+                                                    {
                                                         show_task_row_with_drag(
                                                             ui,
                                                             task,
+                                                            visual_index,
                                                             self.is_task_favorite(&task.id),
                                                             environment,
                                                             sort_mode,
@@ -5271,21 +5270,18 @@ impl ProductUiState {
                 .filter(|task| matching_ids.contains(&task.selection_identity()))
                 .cloned()
                 .collect();
-            let sort_mode = self
-                .selected_task_list_id
-                .as_deref()
-                .map(|list_id| self.task_preferences.sort_mode(list_id))
-                .unwrap_or_else(|| self.task_preferences.unified_sort_mode());
+            let sort_mode = self.task_sort();
             let ordered = TaskOrdering::sorted(&selected_tasks, sort_mode);
             workspace_card(self.palette).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for task in &ordered {
+                        for (visual_index, task) in ordered.iter().enumerate() {
                             show_task_row_with_drag(
                                 ui,
                                 task,
+                                visual_index,
                                 self.is_task_favorite(&task.id),
                                 environment,
                                 sort_mode,
@@ -9653,9 +9649,11 @@ fn paint_task_drag_badge(ui: &egui::Ui, palette: UiPalette, title: &str, pointer
     );
 }
 
+#[allow(clippy::too_many_arguments)] // The visible index is part of the row's drag context.
 fn show_task_row_with_drag(
     ui: &mut egui::Ui,
     task: &GoogleTask,
+    visual_index: usize,
     favorite: bool,
     environment: ProductUiEnvironment,
     sort_mode: TaskSortMode,
@@ -9666,6 +9664,7 @@ fn show_task_row_with_drag(
     let drag =
         (enabled && ((sort_mode.allows_reorder() && !task.completed) || allow_move)).then(|| {
             TaskDragPayload {
+                visual_index,
                 identity: task.selection_identity(),
                 parent: task.parent.clone(),
                 completed: task.completed,
@@ -9679,11 +9678,15 @@ fn show_task_row_with_drag(
     let destination = row
         .dnd_hover_payload::<TaskDragPayload>()
         .as_deref()
-        .and_then(|payload| task_drop_intent(payload, task, sort_mode, allow_move));
+        .and_then(|payload| task_drop_intent(payload, task, visual_index, sort_mode, allow_move));
     if let Some(intent) = destination {
         ui.painter_at(row.rect).hline(
             row.rect.left() + 7.0..=row.rect.right() - 7.0,
-            row.rect.top() + 1.0,
+            if matches!(intent, ProductIntent::ReorderTaskAfter { .. }) {
+                row.rect.bottom() - 1.0
+            } else {
+                row.rect.top() + 1.0
+            },
             egui::Stroke::new(2.0, environment.palette.accent),
         );
         if row.dnd_release_payload::<TaskDragPayload>().is_some() {
@@ -9695,6 +9698,7 @@ fn show_task_row_with_drag(
 fn task_drop_intent(
     payload: &TaskDragPayload,
     target: &GoogleTask,
+    visual_index: usize,
     sort_mode: TaskSortMode,
     allow_move: bool,
 ) -> Option<ProductIntent> {
@@ -9712,9 +9716,20 @@ fn task_drop_intent(
         && !payload.completed
         && !target.completed
         && payload.parent == target.parent)
-        .then(|| ProductIntent::ReorderTaskBefore {
-            identity: payload.identity.clone(),
-            before: target_identity,
+        .then(|| {
+            // Moving onto an adjacent lower row must actually swap them,
+            // not place the source before the target where it already was.
+            if payload.visual_index < visual_index {
+                ProductIntent::ReorderTaskAfter {
+                    identity: payload.identity.clone(),
+                    after: target_identity,
+                }
+            } else {
+                ProductIntent::ReorderTaskBefore {
+                    identity: payload.identity.clone(),
+                    before: target_identity,
+                }
+            }
         })
 }
 
@@ -12162,10 +12177,11 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    for item in [&first, &second] {
+                    for (visual_index, item) in [&first, &second].into_iter().enumerate() {
                         super::show_task_row_with_drag(
                             ui,
                             item,
+                            visual_index,
                             false,
                             environment(),
                             TaskSortMode::Manual,
@@ -12243,6 +12259,163 @@ mod tests {
                 before: first.selection_identity(),
             }]
         );
+    }
+
+    #[test]
+    fn task_date_preference_applies_on_first_render_and_drag_in_both_presentations() {
+        let fixtures = [
+            ("later", "Поздний срок", Some("2026-12-11"), "001"),
+            ("today-first", "Сегодня первая", Some("2026-12-09"), "002"),
+            ("today-second", "Сегодня вторая", Some("2026-12-09"), "003"),
+            ("none-first", "Без даты первая", None, "004"),
+            ("none-second", "Без даты вторая", None, "005"),
+            (
+                "later-second",
+                "Поздний срок второй",
+                Some("2026-12-11"),
+                "006",
+            ),
+        ];
+        let mut snapshot = WorkspaceSnapshot::empty();
+        for (id, title, due, position) in fixtures {
+            let mut item = task(due, false);
+            item.id = id.to_owned();
+            item.title = title.to_owned();
+            item.position = Some(position.to_owned());
+            snapshot.tasks.push(item);
+        }
+        let board_id = snapshot.tasks[0].task_list_id.clone();
+        snapshot.task_lists.push(TaskList {
+            id: board_id.clone(),
+            title: "Тестовый список".to_owned(),
+            updated: None,
+        });
+        for (presentation, select_board, legacy_manual) in [
+            (TaskWorkspacePresentation::List, false, true),
+            (TaskWorkspacePresentation::List, true, true),
+            (TaskWorkspacePresentation::Columns, false, true),
+            (TaskWorkspacePresentation::Columns, true, true),
+            (TaskWorkspacePresentation::List, true, false),
+            (TaskWorkspacePresentation::Columns, false, false),
+        ] {
+            let context = product_test_context();
+            // The profile explicitly displays Date but may retain legacy/manual
+            // board settings from an earlier installation.
+            let preference: crate::task_preferences::TaskWorkspacePreferences = if legacy_manual {
+                serde_json::from_value(serde_json::json!({
+                    "sortModes": { (board_id.clone()): "manual" },
+                    "allTasksSortMode": "date",
+                    "presentation": presentation,
+                }))
+                .unwrap()
+            } else {
+                let mut preference = crate::task_preferences::TaskWorkspacePreferences::default();
+                preference.set_presentation(presentation);
+                preference
+            };
+            let mut state = ProductUiState::default();
+            state.restore_task_preferences(preference);
+            state.select_workspace(ProductWorkspace::Tasks);
+            if select_board {
+                state.select_task_list(Some(board_id.clone()));
+            }
+            assert_eq!(state.task_sort(), TaskSortMode::Date);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(970.0, 720.0));
+            let render = |state: &mut ProductUiState, snapshot: &WorkspaceSnapshot, events| {
+                let mut intents = Vec::new();
+                let mut output = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        intents = state.show(ui, snapshot, environment(), WorkspaceUiStatus::Ready);
+                    },
+                );
+                output.textures_delta.clear();
+                (output, intents)
+            };
+            render(&mut state, &snapshot, Vec::new());
+            let initial = render(&mut state, &snapshot, Vec::new()).0;
+            let row = |index: usize| visible_label(&initial, &snapshot.tasks[index].title).unwrap();
+            assert!(
+                row(1).y < row(2).y
+                    && row(2).y < row(0).y
+                    && row(0).y < row(5).y
+                    && row(5).y < row(3).y
+                    && row(3).y < row(4).y,
+                "Date mode must apply before a settings click: {presentation:?}/{select_board}"
+            );
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let drag = |state: &mut ProductUiState, from: usize, to: usize| {
+                let start = row(from);
+                let end = row(to);
+                assert!(
+                    render(
+                        state,
+                        &snapshot,
+                        vec![egui::Event::PointerMoved(start), button(start, true)]
+                    )
+                    .1
+                    .is_empty()
+                );
+                assert!(
+                    render(state, &snapshot, vec![egui::Event::PointerMoved(end)])
+                        .1
+                        .is_empty()
+                );
+                render(state, &snapshot, vec![button(end, false)]).1
+            };
+            for (from, to) in [(2, 1), (4, 3), (5, 0)] {
+                assert_eq!(
+                    drag(&mut state, from, to),
+                    [ProductIntent::ReorderTaskBefore {
+                        identity: snapshot.tasks[from].selection_identity(),
+                        before: snapshot.tasks[to].selection_identity(),
+                    }],
+                    "Same-date drag: {presentation:?}/{select_board}"
+                );
+                assert_eq!(state.task_sort(), TaskSortMode::Date);
+            }
+            for (from, to) in [(1, 2), (3, 4), (0, 5)] {
+                assert_eq!(
+                    drag(&mut state, from, to),
+                    [ProductIntent::ReorderTaskAfter {
+                        identity: snapshot.tasks[from].selection_identity(),
+                        after: snapshot.tasks[to].selection_identity(),
+                    }],
+                    "Moving an item onto the adjacent lower item must change order: {presentation:?}/{select_board}"
+                );
+            }
+            assert!(
+                drag(&mut state, 2, 0).is_empty(),
+                "Cross-date drag must not reorder"
+            );
+            assert!(
+                drag(&mut state, 2, 3).is_empty(),
+                "Dated/undated drag must not reorder"
+            );
+            let mut verified = snapshot.clone();
+            verified.tasks[2].position = Some("0015".to_owned());
+            verified.tasks[4].position = Some("0035".to_owned());
+            verified.tasks[5].position = Some("0005".to_owned());
+            let updated = render(&mut state, &verified, Vec::new()).0;
+            let row = |index: usize| visible_label(&updated, &snapshot.tasks[index].title).unwrap();
+            assert!(
+                row(2).y < row(1).y
+                    && row(1).y < row(5).y
+                    && row(5).y < row(0).y
+                    && row(0).y < row(4).y
+                    && row(4).y < row(3).y
+            );
+            assert_eq!(state.task_sort(), TaskSortMode::Date);
+        }
     }
 
     #[test]
@@ -12727,6 +12900,7 @@ mod tests {
             rects: &mut DragRects,
         ) {
             let payload = TaskDragPayload {
+                visual_index: 1,
                 identity: source_task.selection_identity(),
                 parent: source_task.parent.clone(),
                 completed: source_task.completed,
@@ -12763,7 +12937,13 @@ mod tests {
                                 task_move_to_board_intent(payload, destination_board)
                             } else {
                                 drop_task.and_then(|target| {
-                                    task_drop_intent(payload, target, TaskSortMode::Manual, false)
+                                    task_drop_intent(
+                                        payload,
+                                        target,
+                                        0,
+                                        TaskSortMode::Manual,
+                                        false,
+                                    )
                                 })
                             };
                             if let Some(intent) = intent {
@@ -12845,36 +13025,44 @@ mod tests {
         let mut state = ProductUiState::default();
         state.set_task_sort(TaskSortMode::Date);
         let payload = |task: &GoogleTask| TaskDragPayload {
+            visual_index: 1,
             identity: task.selection_identity(),
             parent: task.parent.clone(),
             completed: task.completed,
             due: task.due,
         };
         assert_eq!(
-            task_drop_intent(
-                &payload(&source),
-                &target,
-                state.task_reorder_sort_mode(&target.task_list_id),
-                false
-            ),
+            task_drop_intent(&payload(&source), &target, 0, state.task_sort(), false),
             Some(ProductIntent::ReorderTaskBefore {
                 identity: source.selection_identity(),
                 before: target.selection_identity(),
             })
         );
         target.due = Some(DateOnly::parse("2026-10-13").unwrap());
-        assert!(task_drop_intent(&payload(&source), &target, TaskSortMode::Date, false).is_none());
+        assert!(
+            task_drop_intent(&payload(&source), &target, 0, TaskSortMode::Date, false).is_none()
+        );
         target.due = None;
-        assert!(task_drop_intent(&payload(&source), &target, TaskSortMode::Date, false).is_none());
+        assert!(
+            task_drop_intent(&payload(&source), &target, 0, TaskSortMode::Date, false).is_none()
+        );
         source.due = None;
-        assert!(task_drop_intent(&payload(&source), &target, TaskSortMode::Date, false).is_some());
+        assert!(
+            task_drop_intent(&payload(&source), &target, 0, TaskSortMode::Date, false).is_some()
+        );
         target.completed = true;
-        assert!(task_drop_intent(&payload(&source), &target, TaskSortMode::Date, false).is_none());
+        assert!(
+            task_drop_intent(&payload(&source), &target, 0, TaskSortMode::Date, false).is_none()
+        );
         target.completed = false;
         target.parent = Some("parent".to_owned());
-        assert!(task_drop_intent(&payload(&source), &target, TaskSortMode::Date, false).is_none());
+        assert!(
+            task_drop_intent(&payload(&source), &target, 0, TaskSortMode::Date, false).is_none()
+        );
         target.parent = None;
-        assert!(task_drop_intent(&payload(&source), &target, TaskSortMode::Title, false).is_none());
+        assert!(
+            task_drop_intent(&payload(&source), &target, 0, TaskSortMode::Title, false).is_none()
+        );
         assert_eq!(state.task_sort(), TaskSortMode::Date);
     }
 

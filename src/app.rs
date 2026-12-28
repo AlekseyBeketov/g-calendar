@@ -317,6 +317,7 @@ fn demo_mode_blocks_intent(intent: &ProductIntent) -> bool {
             | ProductIntent::SetTaskCompleted { .. }
             | ProductIntent::SetTaskFavorite { .. }
             | ProductIntent::ReorderTaskBefore { .. }
+            | ProductIntent::ReorderTaskAfter { .. }
             | ProductIntent::MoveTaskToBoard { .. }
             | ProductIntent::SaveTask { .. }
             | ProductIntent::SaveTaskList { .. }
@@ -5035,7 +5036,10 @@ impl CalendarApp {
             ProductIntent::ClearDiagnostics => self.clear_diagnostics(),
             ProductIntent::RefreshNotificationStatus => self.refresh_notification_runtime_status(),
             ProductIntent::ReorderTaskBefore { identity, before } => {
-                self.start_reorder_task(identity, before)
+                self.start_reorder_task(identity, before, false)
+            }
+            ProductIntent::ReorderTaskAfter { identity, after } => {
+                self.start_reorder_task(identity, after, true)
             }
             ProductIntent::MoveTaskToBoard {
                 identity,
@@ -6334,7 +6338,8 @@ impl CalendarApp {
     fn start_reorder_task(
         &mut self,
         identity: TaskSelectionIdentity,
-        before: TaskSelectionIdentity,
+        target: TaskSelectionIdentity,
+        place_after: bool,
     ) {
         if self.mutation_in_flight || self.mutation_recovery_in_progress {
             self.feedback =
@@ -6360,17 +6365,19 @@ impl CalendarApp {
             .snapshot
             .tasks
             .iter()
-            .find(|task| task.selection_identity() == before && !task.deleted)
+            .find(|task| task.selection_identity() == target && !task.deleted)
         else {
             self.feedback = Some("Целевая позиция больше не доступна. Обновите список.".to_owned());
             return;
         };
-        let sort_mode = self
-            .product_ui
-            .task_reorder_sort_mode(&source_task.task_list_id);
-        let Some(previous_sibling) =
-            reorder_previous_sibling(&source_task, target_task, &self.snapshot.tasks, sort_mode)
-        else {
+        let sort_mode = self.product_ui.task_sort();
+        let Some(previous_sibling) = reorder_previous_sibling(
+            &source_task,
+            target_task,
+            &self.snapshot.tasks,
+            sort_mode,
+            place_after,
+        ) else {
             self.feedback = Some(
                 "Задачу можно переставить только перед незавершённым соседом того же списка; в режиме «Дата» сроки должны совпадать."
                     .to_owned(),
@@ -7366,6 +7373,7 @@ fn reorder_previous_sibling(
     target: &GoogleTask,
     tasks: &[GoogleTask],
     sort_mode: TaskSortMode,
+    place_after: bool,
 ) -> Option<Option<GoogleTask>> {
     if source.selection_identity() == target.selection_identity()
         || source.task_list_id != target.task_list_id
@@ -7392,10 +7400,14 @@ fn reorder_previous_sibling(
     let target_index = remaining_siblings
         .iter()
         .position(|task| task.selection_identity() == target.selection_identity())?;
-    if target_index == 0 {
+    if place_after {
+        // Google Tasks move(previous=target) inserts the task directly after
+        // its intended sibling, without patching any date or content fields.
+        Some(Some(remaining_siblings[target_index].clone()))
+    } else if target_index == 0 {
         Some(None)
     } else {
-        TaskOrdering::previous_for_move(source, target, tasks).map(Some)
+        Some(Some(remaining_siblings[target_index - 1].clone()))
     }
 }
 
@@ -9568,16 +9580,30 @@ mod tests {
             undated.clone(),
         ];
         assert!(matches!(
-            reorder_previous_sibling(&moving, &first, &tasks, TaskSortMode::Date),
+            reorder_previous_sibling(&moving, &first, &tasks, TaskSortMode::Date, false),
             Some(None)
         ));
-        assert!(
-            reorder_previous_sibling(&moving, &another_date, &tasks, TaskSortMode::Date).is_none()
+        assert_eq!(
+            reorder_previous_sibling(&first, &moving, &tasks, TaskSortMode::Date, true),
+            Some(Some(moving.clone()))
         );
-        assert!(reorder_previous_sibling(&moving, &undated, &tasks, TaskSortMode::Date).is_none());
-        assert!(reorder_previous_sibling(&moving, &first, &tasks, TaskSortMode::Title).is_none());
         assert!(
-            reorder_previous_sibling(&moving, &another_date, &tasks, TaskSortMode::Manual)
+            reorder_previous_sibling(&first, &another_date, &tasks, TaskSortMode::Date, true)
+                .is_none()
+        );
+        assert!(
+            reorder_previous_sibling(&moving, &another_date, &tasks, TaskSortMode::Date, false)
+                .is_none()
+        );
+        assert!(
+            reorder_previous_sibling(&moving, &undated, &tasks, TaskSortMode::Date, false)
+                .is_none()
+        );
+        assert!(
+            reorder_previous_sibling(&moving, &first, &tasks, TaskSortMode::Title, false).is_none()
+        );
+        assert!(
+            reorder_previous_sibling(&moving, &another_date, &tasks, TaskSortMode::Manual, false)
                 .is_some()
         );
 
@@ -9585,7 +9611,7 @@ mod tests {
         let mut tasks = tasks.to_vec();
         tasks.push(undated_second.clone());
         assert!(
-            reorder_previous_sibling(&undated_second, &undated, &tasks, TaskSortMode::Date)
+            reorder_previous_sibling(&undated_second, &undated, &tasks, TaskSortMode::Date, false)
                 .is_some()
         );
     }
@@ -9603,10 +9629,10 @@ mod tests {
             unrelated.clone(),
         ];
         let before_first =
-            reorder_previous_sibling(&moving, &first, &tasks, TaskSortMode::Manual).unwrap();
+            reorder_previous_sibling(&moving, &first, &tasks, TaskSortMode::Manual, false).unwrap();
         assert!(before_first.is_none());
         let before_last =
-            reorder_previous_sibling(&moving, &last, &tasks, TaskSortMode::Manual).unwrap();
+            reorder_previous_sibling(&moving, &last, &tasks, TaskSortMode::Manual, false).unwrap();
         assert_eq!(
             before_last.as_ref().map(|task| task.id.as_str()),
             Some("first")

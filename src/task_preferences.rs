@@ -40,6 +40,9 @@ impl TaskWorkspacePreferences {
         self.presentation = presentation;
     }
 
+    /// Legacy per-list setting retained for Swift-compatible profile storage.
+    /// The current workspace has one global sorting control, so rendering and
+    /// task reordering both use `unified_sort_mode` instead.
     pub fn sort_mode(&self, board_id: &str) -> TaskSortMode {
         self.sort_modes
             .get(board_id)
