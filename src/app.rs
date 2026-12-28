@@ -325,6 +325,7 @@ fn demo_mode_blocks_intent(intent: &ProductIntent) -> bool {
             | ProductIntent::DeleteCompletedTasks { .. }
             | ProductIntent::SaveEvent { .. }
             | ProductIntent::MoveCalendarEvent { .. }
+            | ProductIntent::ResizeCalendarEvent { .. }
             | ProductIntent::DeleteEvent { .. }
             | ProductIntent::SaveCalendar(_)
             | ProductIntent::RetryCalendarVerification
@@ -5007,6 +5008,13 @@ impl CalendarApp {
             } => {
                 self.start_move_calendar_event(identity, start, end);
             }
+            ProductIntent::ResizeCalendarEvent {
+                identity,
+                start,
+                end,
+            } => {
+                self.start_change_calendar_event_times(identity, start, end, true);
+            }
             ProductIntent::SaveEvent {
                 identity,
                 calendar_id,
@@ -5682,6 +5690,16 @@ impl CalendarApp {
         start: EventTimeDraft,
         end: EventTimeDraft,
     ) {
+        self.start_change_calendar_event_times(identity, start, end, false);
+    }
+
+    fn start_change_calendar_event_times(
+        &mut self,
+        identity: CalendarEventIdentity,
+        start: EventTimeDraft,
+        end: EventTimeDraft,
+        resize: bool,
+    ) {
         if self.demo_mode
             || self.mutation_in_flight
             || self.mutation_recovery_in_progress
@@ -5706,7 +5724,11 @@ impl CalendarApp {
             .calendars
             .iter()
             .any(|calendar| calendar.id == identity.calendar_id && calendar.is_writable())
-            || !is_new_range_of_same_duration(event, &start, &end)
+            || !(if resize {
+                is_valid_calendar_resize(event, &start, &end)
+            } else {
+                is_new_range_of_same_duration(event, &start, &end)
+            })
         {
             return;
         }
@@ -5732,7 +5754,11 @@ impl CalendarApp {
         self.refresh_after_mutation = false;
         self.egui_context.request_repaint();
         thread::spawn(move || {
-            let patch = event_patch_for_move(&expected.start, &expected.end);
+            let patch = if resize {
+                event_patch_for_resize(&expected.end)
+            } else {
+                event_patch_for_move(&expected.start, &expected.end)
+            };
             let result = GoogleMutationService::new(
                 session.executor.as_ref(),
                 &SystemRunnerClock,
@@ -7207,6 +7233,13 @@ fn event_patch_for_move(start: &EventTimeDraft, end: &EventTimeDraft) -> EventPa
     }
 }
 
+fn event_patch_for_resize(end: &EventTimeDraft) -> EventPatch {
+    EventPatch {
+        end: Some(end.clone()),
+        ..EventPatch::default()
+    }
+}
+
 fn optimistic_event_time(draft: &EventTimeDraft) -> EventTime {
     match draft {
         EventTimeDraft::AllDay(date) => EventTime {
@@ -7748,6 +7781,41 @@ fn is_new_range_of_same_duration(
         }
         _ => false,
     }
+}
+
+fn is_valid_calendar_resize(
+    event: &CalendarEvent,
+    start: &EventTimeDraft,
+    end: &EventTimeDraft,
+) -> bool {
+    let (
+        EventTimeDraft::Timed {
+            instant: start,
+            time_zone: start_zone,
+        },
+        EventTimeDraft::Timed {
+            instant: end,
+            time_zone: end_zone,
+        },
+        Some(old_start),
+        Some(old_end),
+    ) = (start, end, event.start.instant, event.end.instant)
+    else {
+        return false;
+    };
+    let old_duration = old_end - old_start;
+    let duration = *end - *start;
+    let minimum = old_duration.min(chrono::Duration::minutes(5));
+    let delta = duration - old_duration;
+    old_duration > chrono::Duration::zero()
+        && *start == old_start
+        && start_zone == &event.start.time_zone_id
+        && end_zone == &event.end.time_zone_id
+        && duration >= minimum
+        && !delta.is_zero()
+        && (duration == minimum
+            || (delta.num_seconds() % 900 == 0
+                && delta == chrono::Duration::seconds(delta.num_seconds())))
 }
 
 fn event_time_matches(actual: &EventTime, expected: &EventTimeDraft) -> bool {
@@ -12639,6 +12707,90 @@ mod tests {
         assert!(app_notification_ids(&center).is_empty());
         assert!(app.pending_completed_task_deletes_recovery.is_none());
         assert!(app.mutation_recovery_complete);
+    }
+
+    #[test]
+    fn event_resize_patches_only_end_and_accepts_only_relative_quarter_hours_or_minimum() {
+        let mut original = synthetic_event("event-1", "Original title");
+        original["start"] =
+            json!({"dateTime":"2026-03-09T09:00:00+03:00", "timeZone":"Europe/Moscow"});
+        original["end"] =
+            json!({"dateTime":"2026-03-09T09:04:00+03:00", "timeZone":"Europe/Moscow"});
+        let before = CalendarEvent::decode_api(&original, "cal-1").unwrap();
+        let draft = |time| EventTimeDraft::Timed {
+            instant: DateTime::parse_from_rfc3339(&format!("2026-03-09T{time}+03:00")).unwrap(),
+            time_zone: Some("Europe/Moscow".into()),
+        };
+        let start = draft("09:00:00");
+        let end = draft("09:19:00");
+        assert!(super::is_valid_calendar_resize(&before, &start, &end));
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &start,
+            &draft("09:04:00")
+        ));
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &start,
+            &draft("09:03:00")
+        ));
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &start,
+            &draft("09:20:00")
+        ));
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &draft("09:01:00"),
+            &end
+        ));
+        let wrong_zone = EventTimeDraft::Timed {
+            instant: DateTime::parse_from_rfc3339("2026-03-09T09:19:00+03:00").unwrap(),
+            time_zone: None,
+        };
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &start,
+            &wrong_zone
+        ));
+
+        let mut resized = original.clone();
+        resized["end"]["dateTime"] = json!("2026-03-09T09:19:00+03:00");
+        let after = CalendarEvent::decode_api(&resized, "cal-1").unwrap();
+        let identity = before.identity();
+        let executor = SyntheticMutationExecutor::new([
+            synthetic_response(json!({"id":"cal-1","summary":"Calendar","accessRole":"writer"})),
+            synthetic_response(original),
+            synthetic_response(json!({"id":"event-1"})),
+            synthetic_response(resized),
+        ]);
+        let journal = MemoryMutationJournalStore::default();
+        let result = synthetic_service(&executor, &SyntheticMutationClock, &journal)
+            .patch_event(
+                &identity,
+                super::event_patch_for_resize(&end),
+                MutationAuthorization::UserSave,
+            )
+            .unwrap();
+        let request = executor.event_patch_body.lock().unwrap();
+        assert_eq!(request.as_ref().unwrap().as_object().unwrap().len(), 1);
+        assert!(request.as_ref().unwrap().get("end").is_some());
+        drop(request);
+        let mut initial = WorkspaceSnapshot::empty();
+        initial.events.push(before);
+        let (mut app, store) = synthetic_calendar_app(initial);
+        deliver_mutation_success(
+            &mut app,
+            MutationAction::EventMove,
+            MutationExpectation::EventMove(super::EventMoveExpectation {
+                identity,
+                start,
+                end,
+            }),
+            result,
+        );
+        assert_eq!(app.snapshot.events[0], after);
+        assert_eq!(store.load().unwrap().events[0], after);
     }
 
     #[test]

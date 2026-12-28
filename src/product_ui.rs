@@ -230,6 +230,11 @@ pub enum ProductIntent {
         start: EventTimeDraft,
         end: EventTimeDraft,
     },
+    ResizeCalendarEvent {
+        identity: CalendarEventIdentity,
+        start: EventTimeDraft,
+        end: EventTimeDraft,
+    },
     OpenTask(TaskSelectionIdentity),
     EditTask(TaskSelectionIdentity),
     RequestTaskDeletion(TaskSelectionIdentity),
@@ -3635,15 +3640,24 @@ impl ProductUiState {
                                 empty_click = None;
                             }
                             let calendar = calendar_by_id.get(event.calendar_id.as_str()).copied();
-                            let response = show_timed_event_card(
+                            let can_resize = can_create
+                                && !self.toolbar_refresh_blocked
+                                && event.end.instant.is_some_and(|end| {
+                                    end > interval.start && end <= interval.end_exclusive
+                                });
+                            let (response, resize) = show_timed_event_card(
                                 ui,
                                 (card, clip),
                                 event,
                                 calendar,
                                 environment,
                                 (day.date, &placement.identity),
+                                can_resize,
                                 intents,
                             );
+                            if let Some(resize) = resize {
+                                drag.begin_resize(&resize, event, calendar, day.date);
+                            }
                             drag.begin(
                                 &response,
                                 event,
@@ -6231,6 +6245,7 @@ struct CalendarDragOrigin {
     event: CalendarEvent,
     // Offset from the event's *actual* start, not the top of a clipped card.
     grabbed_after_start: Option<Duration>,
+    resize_press_y: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -6344,7 +6359,31 @@ impl CalendarGridDrag {
             date,
             event: event.clone(),
             grabbed_after_start,
+            resize_press_y: None,
         });
+    }
+
+    fn begin_resize(
+        &mut self,
+        response: &egui::Response,
+        event: &CalendarEvent,
+        calendar: Option<&CalendarInfo>,
+        date: DateOnly,
+    ) {
+        if self.origin.is_some() {
+            return;
+        }
+        let Some(press_y) = response
+            .ctx
+            .input(|input| input.pointer.press_origin())
+            .map(|point| point.y)
+        else {
+            return;
+        };
+        self.begin(response, event, calendar, date, None);
+        if let Some(origin) = &mut self.origin {
+            origin.resize_press_y = Some(press_y);
+        }
     }
 
     fn offer(&mut self, area: CalendarDropArea, bounds: egui::Rect, clip: egui::Rect) {
@@ -6395,19 +6434,40 @@ impl CalendarGridDrag {
             return false;
         };
         let candidate = self.pointer.zip(self.target).and_then(|(pointer, target)| {
-            calendar_move_times(&origin, target, pointer, environment.time_zone)
-                .map(|(start, end)| (target, start, end))
+            let times = if origin.resize_press_y.is_some() {
+                calendar_resize_times(&origin, target, pointer, environment.time_zone)
+            } else {
+                calendar_move_times(&origin, target, pointer, environment.time_zone)
+            };
+            times.map(|(start, end)| (target, start, end))
         });
         if let Some((target, start, end)) = candidate {
             if self.released {
-                intents.push(ProductIntent::MoveCalendarEvent {
-                    identity: origin.event.identity(),
-                    start,
-                    end,
-                });
+                if origin.resize_press_y.is_some() {
+                    if !origin.event.end.instant.is_some_and(|old| {
+                        matches!(&end, EventTimeDraft::Timed { instant, .. } if *instant == old)
+                    }) {
+                        intents.push(ProductIntent::ResizeCalendarEvent {
+                            identity: origin.event.identity(),
+                            start,
+                            end,
+                        });
+                    }
+                } else {
+                    intents.push(ProductIntent::MoveCalendarEvent {
+                        identity: origin.event.identity(),
+                        start,
+                        end,
+                    });
+                }
             } else {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                paint_calendar_drop(ui, target, &start, &end, environment);
+                let resizing = origin.resize_press_y.is_some();
+                ui.ctx().set_cursor_icon(if resizing {
+                    egui::CursorIcon::ResizeVertical
+                } else {
+                    egui::CursorIcon::Grabbing
+                });
+                paint_calendar_drop(ui, target, &start, &end, environment, resizing);
             }
         } else if self.down {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
@@ -6510,12 +6570,64 @@ fn calendar_move_times(
     ))
 }
 
+fn calendar_resize_times(
+    origin: &CalendarDragOrigin,
+    target: CalendarDrop,
+    pointer: egui::Pos2,
+    zone: Tz,
+) -> Option<(EventTimeDraft, EventTimeDraft)> {
+    let CalendarDropArea::Timed { start, end } = target.area else {
+        return None;
+    };
+    if local_date(start, zone) != origin.date {
+        return None;
+    }
+    let old_start = origin.event.start.instant?;
+    let old_end = origin.event.end.instant?;
+    let length = old_end - old_start;
+    if length <= Duration::zero() {
+        return None;
+    }
+    let delta =
+        f64::from(pointer.y - origin.resize_press_y?) / CalendarGridLayout::POINTS_PER_MINUTE;
+    if !delta.is_finite() {
+        return None;
+    }
+    let steps = (delta / 15.0).round() as i64;
+    let new_length = length
+        .checked_add(&Duration::try_minutes(steps.checked_mul(15)?)?)?
+        .max(length.min(Duration::minutes(5)));
+    let new_end = old_start.checked_add_signed(new_length)?;
+    if new_end > end || new_end <= start {
+        return None;
+    }
+    let time_zone = origin.event.end.time_zone_id.clone();
+    let new_end = time_zone
+        .as_deref()
+        .and_then(|id| id.parse::<Tz>().ok())
+        .map_or_else(
+            || new_end.with_timezone(old_end.offset()),
+            |zone| new_end.with_timezone(&zone).fixed_offset(),
+        );
+    Some((
+        EventTimeDraft::Timed {
+            instant: old_start,
+            time_zone: origin.event.start.time_zone_id.clone(),
+        },
+        EventTimeDraft::Timed {
+            instant: new_end,
+            time_zone,
+        },
+    ))
+}
+
 fn paint_calendar_drop(
     ui: &egui::Ui,
     target: CalendarDrop,
     start: &EventTimeDraft,
     end: &EventTimeDraft,
     environment: ProductUiEnvironment,
+    resizing: bool,
 ) {
     let palette = environment.palette;
     let painter = ui.painter().with_clip_rect(target.visible);
@@ -6540,8 +6652,18 @@ fn paint_calendar_drop(
                 ),
             )
             .intersect(target.visible);
-            let at = start.with_timezone(&environment.time_zone).format("%H:%M");
-            (rect, format!("Перенести на {at}"))
+            let label = if resizing {
+                format!(
+                    "До {}",
+                    end.with_timezone(&environment.time_zone).format("%H:%M")
+                )
+            } else {
+                format!(
+                    "Перенести на {}",
+                    start.with_timezone(&environment.time_zone).format("%H:%M")
+                )
+            };
+            (rect, label)
         }
         (CalendarDropArea::Date { .. }, _, _) => (target.bounds.shrink(2.0), String::new()),
         _ => return,
@@ -7452,6 +7574,150 @@ mod calendar_slot_tests {
             previous_gap > 8.0 && next_gap > 8.0 && (previous_gap - next_gap).abs() <= 2.0,
             "gaps around undated: {previous_gap} then {next_gap}"
         );
+    }
+
+    #[test]
+    fn timed_resize_handle_preserves_start_and_emits_only_on_release() {
+        for mode in [
+            CalendarPresentationMode::Day,
+            CalendarPresentationMode::Week,
+        ] {
+            for scenario in [
+                "grow",
+                "grow-short",
+                "minimum",
+                "return",
+                "escape",
+                "outside",
+                "reader",
+                "recurring",
+            ] {
+                let context = calendar_test_context();
+                let mut state = ProductUiState {
+                    calendar_mode: mode,
+                    ..ProductUiState::default()
+                };
+                let mut snapshot = snapshot(if scenario == "reader" {
+                    "reader"
+                } else {
+                    "owner"
+                });
+                let old_end = if matches!(scenario, "return" | "grow-short") {
+                    "10:04:00"
+                } else {
+                    "11:00:00"
+                };
+                let mut payload = serde_json::json!({
+                    "id": "resize-timed", "summary": "Длительность",
+                    "start": {"dateTime": "2026-12-09T10:00:00+03:00", "timeZone": "Europe/Moscow"},
+                    "end": {"dateTime": format!("2026-12-09T{old_end}+03:00"), "timeZone": "Europe/Moscow"}
+                });
+                if scenario == "recurring" {
+                    payload["recurringEventId"] = serde_json::json!("series");
+                }
+                let event = CalendarEvent::decode_api(&payload, "fixture").unwrap();
+                snapshot.events = vec![event.clone()];
+                frame(&context, &mut state, &snapshot, vec![]);
+                let (output, _) = frame(&context, &mut state, &snapshot, vec![]);
+                let color = Color32::from_rgb(0x12, 0x8f, 0xa8);
+                let card = output
+                    .shapes
+                    .iter()
+                    .find_map(|entry| match &entry.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == color
+                                && entry.clip_rect.contains(rect.rect.center()) =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("visible timed event");
+                let point = egui::pos2(card.center().x, card.bottom() - 3.0);
+                let target =
+                    point + egui::vec2(0.0, if scenario == "minimum" { -48.0 } else { 12.0 });
+                let (hovered, _) = frame(
+                    &context,
+                    &mut state,
+                    &snapshot,
+                    vec![egui::Event::PointerMoved(point)],
+                );
+                if scenario != "reader" && scenario != "recurring" {
+                    assert_eq!(
+                        hovered.platform_output.cursor_icon,
+                        egui::CursorIcon::ResizeVertical,
+                        "{mode:?} {scenario}"
+                    );
+                }
+                let (_, intents) = frame(&context, &mut state, &snapshot, vec![press(point, true)]);
+                assert!(intents.is_empty());
+                let (_, intents) = frame(
+                    &context,
+                    &mut state,
+                    &snapshot,
+                    vec![egui::Event::PointerMoved(target)],
+                );
+                assert!(intents.is_empty());
+                let release = match scenario {
+                    "return" => {
+                        frame(
+                            &context,
+                            &mut state,
+                            &snapshot,
+                            vec![egui::Event::PointerMoved(point)],
+                        );
+                        point
+                    }
+                    "escape" => {
+                        frame(
+                            &context,
+                            &mut state,
+                            &snapshot,
+                            vec![egui::Event::Key {
+                                key: egui::Key::Escape,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers::NONE,
+                            }],
+                        );
+                        target
+                    }
+                    "outside" => egui::pos2(-10.0, -10.0),
+                    _ => target,
+                };
+                let (_, intents) = frame(
+                    &context,
+                    &mut state,
+                    &snapshot,
+                    vec![egui::Event::PointerMoved(release), press(release, false)],
+                );
+                if matches!(scenario, "grow" | "grow-short" | "minimum") {
+                    let new_end = match scenario {
+                        "minimum" => "10:05:00",
+                        "grow-short" => "10:19:00",
+                        _ => "11:15:00",
+                    };
+                    let draft = |time| EventTimeDraft::Timed {
+                        instant: DateTime::parse_from_rfc3339(&format!("2026-12-09T{time}+03:00"))
+                            .unwrap(),
+                        time_zone: Some("Europe/Moscow".into()),
+                    };
+                    assert_eq!(
+                        intents,
+                        vec![ProductIntent::ResizeCalendarEvent {
+                            identity: event.identity(),
+                            start: draft("10:00:00"),
+                            end: draft(new_end),
+                        }],
+                        "{mode:?} {scenario}"
+                    );
+                } else {
+                    assert!(intents.is_empty(), "{mode:?} {scenario}: {intents:?}");
+                }
+                assert!(state.event_editor.is_none());
+            }
+        }
     }
 
     #[test]
@@ -8756,8 +9022,9 @@ fn show_timed_event_card(
     calendar: Option<&CalendarInfo>,
     environment: ProductUiEnvironment,
     (date, identity): (DateOnly, &CalendarEventIdentity),
+    can_resize: bool,
     intents: &mut Vec<ProductIntent>,
-) -> egui::Response {
+) -> (egui::Response, Option<egui::Response>) {
     use crate::ui_icons::{Icon, paint_icon};
     use crate::ui_typography::{TextRole, font};
 
@@ -8795,9 +9062,26 @@ fn show_timed_event_card(
         ""
     };
     let hit_rect = card.intersect(clip);
+    let resize_rect = egui::Rect::from_min_max(
+        egui::pos2(card.left(), card.bottom() - 6.0),
+        card.right_bottom(),
+    )
+    .intersect(clip);
+    let resize = (can_resize && writable && resize_rect.is_positive()).then(|| {
+        ui.interact(
+            resize_rect,
+            ui.make_persistent_id(("calendar-time-card-resize", date, identity)),
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+    });
+    let mut body_rect = hit_rect;
+    if resize.is_some() {
+        body_rect.max.y = body_rect.max.y.min(resize_rect.top()).max(body_rect.min.y);
+    }
     let response = ui
         .interact(
-            hit_rect,
+            body_rect,
             ui.make_persistent_id(("calendar-time-card", date, identity)),
             if writable {
                 egui::Sense::click_and_drag()
@@ -8818,13 +9102,28 @@ fn show_timed_event_card(
     }
     let painter = ui.painter().with_clip_rect(hit_rect);
     let accent = event_color.or(source_color).unwrap_or(palette.accent);
-    let fill = if response.hovered() || response.has_focus() {
+    let fill = if response.hovered()
+        || response.has_focus()
+        || resize.as_ref().is_some_and(|r| r.hovered() || r.dragged())
+    {
         color_over(accent, palette.surface, 0.85)
     } else {
         accent
     };
     let ink = calendar_solid_ink(fill);
     painter.rect_filled(card, 5.0, fill);
+    if resize
+        .as_ref()
+        .is_some_and(|r| response.hovered() || r.hovered() || r.dragged())
+    {
+        painter.line_segment(
+            [
+                egui::pos2(card.center().x - 6.0, card.bottom() - 3.0),
+                egui::pos2(card.center().x + 6.0, card.bottom() - 3.0),
+            ],
+            egui::Stroke::new(1.0, ink),
+        );
+    }
     if response.has_focus() {
         painter.rect_stroke(
             card,
@@ -8834,7 +9133,7 @@ fn show_timed_event_card(
         );
     }
     if card.width() < 12.0 || card.height() < 13.0 {
-        return response;
+        return (response, resize);
     }
     let show_lock = !writable && card.width() >= 104.0;
     if show_lock {
@@ -8878,7 +9177,7 @@ fn show_timed_event_card(
             false,
         );
     }
-    response
+    (response, resize)
 }
 
 fn show_workspace_task_row(
