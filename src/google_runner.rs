@@ -28,7 +28,7 @@ const MAX_JITTER: Duration = Duration::from_millis(250);
 /// values and request bodies because either may contain private data.
 pub struct GoogleHttpRequest {
     /// Present only for validated Google API operations; OAuth endpoints have
-    /// no product operation and are not written to diagnostics.
+    /// no product operation; their failures use a dedicated safe diagnostic.
     pub operation: Option<GoogleOperation>,
     pub method: HttpMethod,
     pub url: String,
@@ -101,6 +101,9 @@ pub trait GoogleHttpClient: Send + Sync {
         output_limit: usize,
         cancellation: Option<&dyn ReadCancellation>,
     ) -> Result<GoogleHttpResponse, HttpFailure>;
+
+    /// Opt-in, typed OAuth diagnostics. Ordinary transports ignore this hook.
+    fn record_oauth_failure(&self, _failure: crate::diagnostics::OAuthDiagnosticFailure) {}
 }
 
 /// A provider bound to one Google account/profile.

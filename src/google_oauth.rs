@@ -4,10 +4,14 @@
 //! browser. Those operations belong to the transport and macOS integration
 //! boundaries.
 
+use crate::diagnostics::{
+    OAuthDiagnosticFailure, OAuthDiagnosticReason as Reason, OAuthDiagnosticStage as Stage,
+};
 use crate::google_credentials::GoogleOAuthCredential;
 use crate::google_request::HttpMethod;
 use crate::google_runner::{
-    GoogleAccessTokenProvider, GoogleHttpClient, GoogleHttpRequest, HttpFailure, TokenFailure,
+    GoogleAccessTokenProvider, GoogleHttpClient, GoogleHttpRequest, GoogleHttpResponse,
+    HttpFailure, TokenFailure,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -294,9 +298,14 @@ impl GoogleOAuthEndpoint {
         deadline: Instant,
     ) -> Result<GoogleOAuthUserInfo, TokenFailure> {
         if access_token.is_empty() {
-            return Err(TokenFailure::Authentication);
+            return Err(oauth_authentication_failure(
+                http,
+                Stage::UserInfo,
+                None,
+                Reason::MissingAccessToken,
+            ));
         }
-        let timeout = remaining_timeout(deadline)?;
+        let timeout = oauth_timeout(http, Stage::UserInfo, deadline)?;
         let request = GoogleHttpRequest {
             operation: None,
             method: HttpMethod::Get,
@@ -308,23 +317,17 @@ impl GoogleOAuthEndpoint {
             body: None,
             timeout,
         };
-        let response = http
-            .send(&request, MAX_OAUTH_RESPONSE_BYTES, None)
-            .map_err(map_http_failure)?;
-        if remaining_timeout(deadline).is_err()
-            || response.status_code != 200
-            || response.body.len() > MAX_OAUTH_RESPONSE_BYTES
-        {
-            return Err(TokenFailure::Authentication);
-        }
-        let value: Value =
-            serde_json::from_slice(&response.body).map_err(|_| TokenFailure::Authentication)?;
-        let object = value.as_object().ok_or(TokenFailure::Authentication)?;
+        let response = send_oauth_request(http, Stage::UserInfo, &request, deadline)?;
+        let invalid = || {
+            oauth_authentication_failure(http, Stage::UserInfo, Some(200), Reason::InvalidResponse)
+        };
+        let value: Value = serde_json::from_slice(&response.body).map_err(|_| invalid())?;
+        let object = value.as_object().ok_or_else(invalid)?;
         let subject = object
             .get("sub")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty() && value.len() <= 255)
-            .ok_or(TokenFailure::Authentication)?;
+            .ok_or_else(invalid)?;
 
         Ok(GoogleOAuthUserInfo {
             subject: subject.to_owned(),
@@ -461,7 +464,7 @@ fn request_token(
     require_scope: bool,
     require_refresh_token: bool,
 ) -> Result<GoogleOAuthToken, TokenFailure> {
-    let timeout = remaining_timeout(deadline)?;
+    let timeout = oauth_timeout(http, Stage::Token, deadline)?;
     let request = GoogleHttpRequest {
         operation: None,
         method: HttpMethod::Post,
@@ -473,32 +476,27 @@ fn request_token(
         body: Some(GoogleOAuthEndpoint::form(values)),
         timeout,
     };
-    let response = http
-        .send(&request, MAX_OAUTH_RESPONSE_BYTES, None)
-        .map_err(map_http_failure)?;
-    if remaining_timeout(deadline).is_err()
-        || response.status_code != 200
-        || response.body.len() > MAX_OAUTH_RESPONSE_BYTES
-    {
-        return Err(TokenFailure::Authentication);
-    }
-    let value: Value =
-        serde_json::from_slice(&response.body).map_err(|_| TokenFailure::Authentication)?;
-    let object = value.as_object().ok_or(TokenFailure::Authentication)?;
+    let response = send_oauth_request(http, Stage::Token, &request, deadline)?;
+    let invalid =
+        || oauth_authentication_failure(http, Stage::Token, Some(200), Reason::InvalidResponse);
+    let value: Value = serde_json::from_slice(&response.body).map_err(|_| invalid())?;
+    let object = value.as_object().ok_or_else(invalid)?;
     if object.get("token_type").and_then(Value::as_str) != Some("Bearer") {
-        return Err(TokenFailure::Authentication);
+        return Err(invalid());
     }
     let access_token = object
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
-        .ok_or(TokenFailure::Authentication)?
+        .ok_or_else(|| {
+            oauth_authentication_failure(http, Stage::Token, Some(200), Reason::MissingAccessToken)
+        })?
         .to_owned();
     let expires_in = object
         .get("expires_in")
         .and_then(Value::as_f64)
         .filter(|seconds| seconds.is_finite() && *seconds > 60.0 && *seconds <= 86_400.0)
-        .ok_or(TokenFailure::Authentication)?;
+        .ok_or_else(invalid)?;
 
     let scopes = object.get("scope").and_then(Value::as_str).map(|scopes| {
         scopes
@@ -507,14 +505,14 @@ fn request_token(
             .collect::<Vec<_>>()
     });
     if require_scope && scopes.is_none() {
-        return Err(TokenFailure::Authentication);
+        return Err(invalid());
     }
     if let Some(scopes) = &scopes
         && !GOOGLE_SCOPES
             .iter()
             .all(|required| scopes.iter().any(|granted| granted == required))
     {
-        return Err(TokenFailure::Authentication);
+        return Err(invalid());
     }
 
     let refresh_token = object
@@ -523,7 +521,12 @@ fn request_token(
         .filter(|token| !token.is_empty())
         .map(str::to_owned);
     if require_refresh_token && refresh_token.is_none() {
-        return Err(TokenFailure::Authentication);
+        return Err(oauth_authentication_failure(
+            http,
+            Stage::Token,
+            Some(200),
+            Reason::MissingRefreshToken,
+        ));
     }
 
     Ok(GoogleOAuthToken {
@@ -532,6 +535,98 @@ fn request_token(
         expires_in: Duration::from_secs_f64(expires_in),
         scopes,
     })
+}
+
+fn record_oauth_failure(
+    http: &dyn GoogleHttpClient,
+    stage: Stage,
+    status: Option<u16>,
+    reason: Reason,
+) {
+    http.record_oauth_failure(OAuthDiagnosticFailure {
+        stage,
+        status,
+        reason,
+    });
+}
+
+fn oauth_authentication_failure(
+    http: &dyn GoogleHttpClient,
+    stage: Stage,
+    status: Option<u16>,
+    reason: Reason,
+) -> TokenFailure {
+    record_oauth_failure(http, stage, status, reason);
+    TokenFailure::Authentication
+}
+
+fn oauth_timeout(
+    http: &dyn GoogleHttpClient,
+    stage: Stage,
+    deadline: Instant,
+) -> Result<Duration, TokenFailure> {
+    remaining_timeout(deadline)
+        .inspect_err(|_| record_oauth_failure(http, stage, None, Reason::Timeout))
+}
+
+fn oauth_http_reason(body: &[u8]) -> Reason {
+    // Match only the documented, fixed codes. Never copy provider strings,
+    // error descriptions, account identifiers or token data to diagnostics.
+    if body.len() > MAX_OAUTH_RESPONSE_BYTES {
+        return Reason::ResponseTooLarge;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return Reason::HttpError;
+    };
+    match value.get("error").and_then(Value::as_str) {
+        Some("invalid_grant") => Reason::InvalidGrant,
+        Some("invalid_client") => Reason::InvalidClient,
+        Some("invalid_request") => Reason::InvalidRequest,
+        Some("invalid_token") => Reason::InvalidToken,
+        Some("unauthorized_client") => Reason::UnauthorizedClient,
+        Some("temporarily_unavailable") => Reason::TemporarilyUnavailable,
+        Some("server_error") => Reason::ServerError,
+        _ => Reason::HttpError,
+    }
+}
+
+fn send_oauth_request(
+    http: &dyn GoogleHttpClient,
+    stage: Stage,
+    request: &GoogleHttpRequest,
+    deadline: Instant,
+) -> Result<GoogleHttpResponse, TokenFailure> {
+    let response = http
+        .send(request, MAX_OAUTH_RESPONSE_BYTES, None)
+        .map_err(|error| {
+            let reason = match error {
+                HttpFailure::Network => Reason::Network,
+                HttpFailure::Redirected => Reason::Redirected,
+                HttpFailure::TimedOut => Reason::Timeout,
+                HttpFailure::OutputTooLarge => Reason::ResponseTooLarge,
+                HttpFailure::Cancelled => Reason::Cancelled,
+            };
+            record_oauth_failure(http, stage, None, reason);
+            map_http_failure(error)
+        })?;
+    let reason = if remaining_timeout(deadline).is_err() {
+        Some(Reason::Timeout)
+    } else if response.status_code != 200 {
+        Some(oauth_http_reason(&response.body))
+    } else if response.body.len() > MAX_OAUTH_RESPONSE_BYTES {
+        Some(Reason::ResponseTooLarge)
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(oauth_authentication_failure(
+            http,
+            stage,
+            Some(response.status_code),
+            reason,
+        ));
+    }
+    Ok(response)
 }
 
 fn remaining_timeout(deadline: Instant) -> Result<Duration, TokenFailure> {
@@ -631,7 +726,12 @@ impl GoogleOAuthAccessTokenProvider {
         let token = request_token(&*self.http, &values, deadline, false, false)?;
         let user_info = GoogleOAuthEndpoint::user_info(&*self.http, &token.access_token, deadline)?;
         if user_info.subject != self.credential.subject {
-            return Err(TokenFailure::Authentication);
+            return Err(oauth_authentication_failure(
+                &*self.http,
+                Stage::UserInfo,
+                Some(200),
+                Reason::SubjectMismatch,
+            ));
         }
         let avatar = if GoogleOAuthEndpoint::has_profile_scope(&self.credential.granted_scopes)
             && token
@@ -660,7 +760,12 @@ impl GoogleOAuthAccessTokenProvider {
 impl GoogleAccessTokenProvider for GoogleOAuthAccessTokenProvider {
     fn access_token(&self, force_refresh: bool, deadline: Instant) -> Result<String, TokenFailure> {
         if !self.credential.validate_for(&self.configuration) {
-            return Err(TokenFailure::Authentication);
+            return Err(oauth_authentication_failure(
+                &*self.http,
+                Stage::Token,
+                None,
+                Reason::InvalidCredential,
+            ));
         }
 
         let mut state = self

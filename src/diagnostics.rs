@@ -1,7 +1,7 @@
 //! Opt-in local diagnostics with a closed, privacy-safe event schema.
 //!
-//! The logger accepts only fixed event/outcome/Google-operation values and a
-//! duration. It has no API for calendar contents, task titles, identifiers,
+//! The logger accepts only fixed event/outcome/Google-operation values,
+//! typed OAuth failure details, and a duration. It has no API for calendar contents, task titles, identifiers,
 //! credentials, or arbitrary payloads.
 
 use crate::google_request::GoogleOperation;
@@ -27,6 +27,7 @@ pub enum DiagnosticEvent {
     Launch,
     RequestStarted,
     RequestFinished,
+    OAuthFailed,
     MutationStarted,
     MutationFinished,
     UiStall,
@@ -39,6 +40,7 @@ impl DiagnosticEvent {
             Self::Launch => "launch",
             Self::RequestStarted => "requestStarted",
             Self::RequestFinished => "requestFinished",
+            Self::OAuthFailed => "oauthFailed",
             Self::MutationStarted => "mutationStarted",
             Self::MutationFinished => "mutationFinished",
             Self::UiStall => "uiStall",
@@ -71,6 +73,78 @@ impl DiagnosticOutcome {
             Self::InvalidResponse => "invalidResponse",
         }
     }
+}
+
+/// The OAuth boundary that failed. Values never contain endpoints or account data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OAuthDiagnosticStage {
+    Token,
+    UserInfo,
+}
+
+impl OAuthDiagnosticStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::UserInfo => "userInfo",
+        }
+    }
+}
+
+/// A closed allowlist of OAuth and local failure categories. Arbitrary
+/// provider error descriptions and response bodies cannot enter the logger.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OAuthDiagnosticReason {
+    Network,
+    Redirected,
+    Timeout,
+    ResponseTooLarge,
+    Cancelled,
+    HttpError,
+    InvalidGrant,
+    InvalidClient,
+    InvalidRequest,
+    InvalidToken,
+    UnauthorizedClient,
+    TemporarilyUnavailable,
+    ServerError,
+    InvalidResponse,
+    MissingAccessToken,
+    MissingRefreshToken,
+    InvalidCredential,
+    SubjectMismatch,
+}
+
+impl OAuthDiagnosticReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Redirected => "redirected",
+            Self::Timeout => "timeout",
+            Self::ResponseTooLarge => "responseTooLarge",
+            Self::Cancelled => "cancelled",
+            Self::HttpError => "httpError",
+            Self::InvalidGrant => "invalid_grant",
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidToken => "invalid_token",
+            Self::UnauthorizedClient => "unauthorized_client",
+            Self::TemporarilyUnavailable => "temporarily_unavailable",
+            Self::ServerError => "server_error",
+            Self::InvalidResponse => "invalidResponse",
+            Self::MissingAccessToken => "missingAccessToken",
+            Self::MissingRefreshToken => "missingRefreshToken",
+            Self::InvalidCredential => "invalidCredential",
+            Self::SubjectMismatch => "subjectMismatch",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OAuthDiagnosticFailure {
+    pub stage: OAuthDiagnosticStage,
+    pub status: Option<u16>,
+    pub reason: OAuthDiagnosticReason,
 }
 
 /// Injectable time source for deterministic retention and rotation tests.
@@ -133,6 +207,7 @@ struct QueuedRecord {
     operation: Option<GoogleOperation>,
     outcome: Option<DiagnosticOutcome>,
     duration_ms: Option<i64>,
+    oauth_failure: Option<OAuthDiagnosticFailure>,
 }
 
 /// Bounded, asynchronous local diagnostics writer.
@@ -248,6 +323,27 @@ impl DiagnosticsLogger {
         outcome: Option<DiagnosticOutcome>,
         duration_ms: Option<i64>,
     ) -> bool {
+        self.record_inner(event, operation, outcome, duration_ms, None)
+    }
+
+    pub fn record_oauth_failure(&self, failure: OAuthDiagnosticFailure) -> bool {
+        self.record_inner(
+            DiagnosticEvent::OAuthFailed,
+            None,
+            Some(DiagnosticOutcome::Failure),
+            None,
+            Some(failure),
+        )
+    }
+
+    fn record_inner(
+        &self,
+        event: DiagnosticEvent,
+        operation: Option<GoogleOperation>,
+        outcome: Option<DiagnosticOutcome>,
+        duration_ms: Option<i64>,
+        oauth_failure: Option<OAuthDiagnosticFailure>,
+    ) -> bool {
         let generation = {
             let state = lock(&self.shared.state);
             if !state.enabled {
@@ -262,6 +358,7 @@ impl DiagnosticsLogger {
             operation,
             outcome,
             duration_ms: duration_ms.map(|value| value.max(0)),
+            oauth_failure,
         };
 
         let mut queue = lock(&self.shared.queue);
@@ -470,6 +567,19 @@ fn encode_record(record: &QueuedRecord) -> io::Result<Vec<u8>> {
             "duration_ms".to_owned(),
             Value::Number((duration_ms.max(0) as u64).into()),
         );
+    }
+    if let Some(failure) = record.oauth_failure {
+        object.insert(
+            "oauthStage".to_owned(),
+            Value::String(failure.stage.as_str().to_owned()),
+        );
+        object.insert(
+            "reason".to_owned(),
+            Value::String(failure.reason.as_str().to_owned()),
+        );
+        if let Some(status) = failure.status.filter(|status| (100..=599).contains(status)) {
+            object.insert("httpStatus".to_owned(), Value::Number(status.into()));
+        }
     }
     let mut bytes = serde_json::to_vec(&Value::Object(object))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not encode log entry"))?;

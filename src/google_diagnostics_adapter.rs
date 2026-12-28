@@ -1,6 +1,8 @@
 //! Privacy-safe instrumentation for the shared Google request boundary.
 
-use crate::diagnostics::{DiagnosticEvent, DiagnosticOutcome, DiagnosticsLogger};
+use crate::diagnostics::{
+    DiagnosticEvent, DiagnosticOutcome, DiagnosticsLogger, OAuthDiagnosticFailure,
+};
 use crate::google_mutations::{MutationDiagnosticOutcome, MutationDiagnosticsObserver};
 use crate::google_request::{GoogleOperation, GoogleRequest};
 use crate::google_runner::{
@@ -12,8 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Adds safe operation-level request records to the application's shared HTTP
-/// boundary. OAuth requests have no `GoogleOperation` and are intentionally
-/// excluded.
+/// boundary. OAuth failures have their own typed record at the validation
+/// boundary; raw OAuth requests and provider responses remain excluded.
 pub struct DiagnosticGoogleHttpClient {
     inner: Arc<dyn GoogleHttpClient>,
     diagnostics: Arc<DiagnosticsLogger>,
@@ -48,6 +50,10 @@ impl GoogleHttpClient for DiagnosticGoogleHttpClient {
             Some(elapsed_milliseconds(start.elapsed())),
         );
         result
+    }
+
+    fn record_oauth_failure(&self, failure: OAuthDiagnosticFailure) {
+        self.diagnostics.record_oauth_failure(failure);
     }
 }
 
@@ -411,7 +417,148 @@ mod tests {
     }
 
     #[test]
-    fn shared_http_adapter_records_fixed_categories_and_omits_oauth_or_private_data() {
+    fn oauth_failures_distinguish_provider_rejection_network_and_missing_token_without_secrets() {
+        use crate::google_credentials::GoogleOAuthCredential;
+        use crate::google_oauth::{GoogleOAuthAccessTokenProvider, GoogleOAuthClientConfiguration};
+        use crate::google_runner::{GoogleAccessTokenProvider, TokenFailure};
+
+        let response = |status_code, body: &str| {
+            Ok(GoogleHttpResponse {
+                status_code,
+                headers: std::collections::BTreeMap::new(),
+                body: body.as_bytes().to_vec(),
+            })
+        };
+        let fixtures = [
+            (
+                response(
+                    400,
+                    r#"{"error":"invalid_grant","error_description":"SECRET DESCRIPTION"}"#,
+                ),
+                Some(400),
+                "invalid_grant",
+            ),
+            (
+                response(
+                    401,
+                    r#"{"error":"invalid_client","error_description":"SECRET DESCRIPTION"}"#,
+                ),
+                Some(401),
+                "invalid_client",
+            ),
+            (
+                response(400, r#"{"error":"SECRET PROVIDER STRING"}"#),
+                Some(400),
+                "httpError",
+            ),
+            (
+                response(503, "SECRET PROVIDER HTML"),
+                Some(503),
+                "httpError",
+            ),
+            (Err(HttpFailure::Network), None, "network"),
+            (
+                response(
+                    200,
+                    r#"{"token_type":"Bearer","expires_in":3600,"refresh_token":"SECRET TOKEN"}"#,
+                ),
+                Some(200),
+                "missingAccessToken",
+            ),
+        ];
+        for (result, status, reason) in fixtures {
+            let directory = FixtureDirectory::new();
+            let diagnostics = Arc::new(DiagnosticsLogger::new(&directory.0, true).unwrap());
+            let client = Arc::new(DiagnosticGoogleHttpClient::new(
+                Arc::new(FakeHttp(result)),
+                Arc::clone(&diagnostics),
+            ));
+            let client_id = "synthetic.apps.googleusercontent.com";
+            let configuration = GoogleOAuthClientConfiguration::bundled(client_id).unwrap();
+            let credential = GoogleOAuthCredential::new(
+                client_id.to_owned(),
+                "SECRET SUBJECT".to_owned(),
+                "SECRET REFRESH TOKEN".to_owned(),
+            );
+            let provider = GoogleOAuthAccessTokenProvider::new(configuration, credential, client);
+            assert_eq!(
+                provider.access_token(false, std::time::Instant::now() + Duration::from_secs(5)),
+                Err(TokenFailure::Authentication)
+            );
+            diagnostics.flush().unwrap();
+
+            let records = record_lines(&directory);
+            assert_eq!(records.len(), 1);
+            let record = &records[0];
+            assert_eq!(record["event"], "oauthFailed");
+            assert_eq!(record["outcome"], "failure");
+            assert_eq!(record["oauthStage"], "token");
+            assert_eq!(record["reason"], reason);
+            assert_eq!(record.get("httpStatus").and_then(Value::as_u64), status);
+            assert!(record.as_object().unwrap().keys().all(|key| {
+                [
+                    "time",
+                    "event",
+                    "outcome",
+                    "oauthStage",
+                    "httpStatus",
+                    "reason",
+                ]
+                .contains(&key.as_str())
+            }));
+            assert!(!record.to_string().contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn userinfo_failures_distinguish_the_stage_and_preserve_timeout_behavior() {
+        use crate::google_oauth::GoogleOAuthEndpoint;
+        use crate::google_runner::TokenFailure;
+
+        let fixtures = [
+            (
+                Err(HttpFailure::TimedOut),
+                TokenFailure::TimedOut,
+                "timeout",
+            ),
+            (
+                Ok(GoogleHttpResponse {
+                    status_code: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: br#"{"name":"SECRET NAME"}"#.to_vec(),
+                }),
+                TokenFailure::Authentication,
+                "invalidResponse",
+            ),
+        ];
+        for (result, expected, reason) in fixtures {
+            let directory = FixtureDirectory::new();
+            let diagnostics = Arc::new(DiagnosticsLogger::new(&directory.0, true).unwrap());
+            let client = DiagnosticGoogleHttpClient::new(
+                Arc::new(FakeHttp(result)),
+                Arc::clone(&diagnostics),
+            );
+            assert_eq!(
+                GoogleOAuthEndpoint::user_info(
+                    &client,
+                    "SECRET ACCESS TOKEN",
+                    std::time::Instant::now() + Duration::from_secs(5)
+                )
+                .unwrap_err(),
+                expected,
+            );
+            diagnostics.flush().unwrap();
+            let records = record_lines(&directory);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["event"], "oauthFailed");
+            assert_eq!(records[0]["oauthStage"], "userInfo");
+            assert_eq!(records[0]["reason"], reason);
+            assert!(!records[0].to_string().contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn shared_http_adapter_records_fixed_categories_and_omits_raw_oauth_or_private_data() {
         let directory = FixtureDirectory::new();
         let diagnostics = Arc::new(DiagnosticsLogger::new(&directory.0, true).unwrap());
         let inner = Arc::new(FakeHttp(Ok(GoogleHttpResponse {
