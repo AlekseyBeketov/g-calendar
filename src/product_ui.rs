@@ -205,6 +205,12 @@ pub enum ProductWorkspace {
     Tasks,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarResizeEdge {
+    Start,
+    End,
+}
+
 /// User actions requested by the UI. The application shell owns their effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProductIntent {
@@ -231,6 +237,7 @@ pub enum ProductIntent {
         end: EventTimeDraft,
     },
     ResizeCalendarEvent {
+        edge: CalendarResizeEdge,
         identity: CalendarEventIdentity,
         start: EventTimeDraft,
         end: EventTimeDraft,
@@ -3640,23 +3647,42 @@ impl ProductUiState {
                                 empty_click = None;
                             }
                             let calendar = calendar_by_id.get(event.calendar_id.as_str()).copied();
-                            let can_resize = can_create
-                                && !self.toolbar_refresh_blocked
+                            let can_resize = can_create && !self.toolbar_refresh_blocked;
+                            let can_resize_start = can_resize
+                                && event.start.instant.is_some_and(|start| {
+                                    start >= interval.start && start < interval.end_exclusive
+                                });
+                            let can_resize_end = can_resize
                                 && event.end.instant.is_some_and(|end| {
                                     end > interval.start && end <= interval.end_exclusive
                                 });
-                            let (response, resize) = show_timed_event_card(
+                            let (response, resize_start, resize_end) = show_timed_event_card(
                                 ui,
                                 (card, clip),
                                 event,
                                 calendar,
                                 environment,
                                 (day.date, &placement.identity),
-                                can_resize,
+                                (can_resize_start, can_resize_end),
                                 intents,
                             );
-                            if let Some(resize) = resize {
-                                drag.begin_resize(&resize, event, calendar, day.date);
+                            if let Some(resize) = resize_start {
+                                drag.begin_resize(
+                                    &resize,
+                                    event,
+                                    calendar,
+                                    day.date,
+                                    CalendarResizeEdge::Start,
+                                );
+                            }
+                            if let Some(resize) = resize_end {
+                                drag.begin_resize(
+                                    &resize,
+                                    event,
+                                    calendar,
+                                    day.date,
+                                    CalendarResizeEdge::End,
+                                );
                             }
                             drag.begin(
                                 &response,
@@ -6245,7 +6271,7 @@ struct CalendarDragOrigin {
     event: CalendarEvent,
     // Offset from the event's *actual* start, not the top of a clipped card.
     grabbed_after_start: Option<Duration>,
-    resize_press_y: Option<f32>,
+    resize: Option<(CalendarResizeEdge, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -6359,7 +6385,7 @@ impl CalendarGridDrag {
             date,
             event: event.clone(),
             grabbed_after_start,
-            resize_press_y: None,
+            resize: None,
         });
     }
 
@@ -6369,6 +6395,7 @@ impl CalendarGridDrag {
         event: &CalendarEvent,
         calendar: Option<&CalendarInfo>,
         date: DateOnly,
+        edge: CalendarResizeEdge,
     ) {
         if self.origin.is_some() {
             return;
@@ -6382,7 +6409,7 @@ impl CalendarGridDrag {
         };
         self.begin(response, event, calendar, date, None);
         if let Some(origin) = &mut self.origin {
-            origin.resize_press_y = Some(press_y);
+            origin.resize = Some((edge, press_y));
         }
     }
 
@@ -6434,7 +6461,7 @@ impl CalendarGridDrag {
             return false;
         };
         let candidate = self.pointer.zip(self.target).and_then(|(pointer, target)| {
-            let times = if origin.resize_press_y.is_some() {
+            let times = if origin.resize.is_some() {
                 calendar_resize_times(&origin, target, pointer, environment.time_zone)
             } else {
                 calendar_move_times(&origin, target, pointer, environment.time_zone)
@@ -6443,11 +6470,16 @@ impl CalendarGridDrag {
         });
         if let Some((target, start, end)) = candidate {
             if self.released {
-                if origin.resize_press_y.is_some() {
-                    if !origin.event.end.instant.is_some_and(|old| {
-                        matches!(&end, EventTimeDraft::Timed { instant, .. } if *instant == old)
+                if let Some((edge, _)) = origin.resize {
+                    let (old, draft) = match edge {
+                        CalendarResizeEdge::Start => (origin.event.start.instant, &start),
+                        CalendarResizeEdge::End => (origin.event.end.instant, &end),
+                    };
+                    if !old.is_some_and(|old| {
+                        matches!(draft, EventTimeDraft::Timed { instant, .. } if *instant == old)
                     }) {
                         intents.push(ProductIntent::ResizeCalendarEvent {
+                            edge,
                             identity: origin.event.identity(),
                             start,
                             end,
@@ -6461,13 +6493,20 @@ impl CalendarGridDrag {
                     });
                 }
             } else {
-                let resizing = origin.resize_press_y.is_some();
+                let resizing = origin.resize.is_some();
                 ui.ctx().set_cursor_icon(if resizing {
                     egui::CursorIcon::ResizeVertical
                 } else {
                     egui::CursorIcon::Grabbing
                 });
-                paint_calendar_drop(ui, target, &start, &end, environment, resizing);
+                paint_calendar_drop(
+                    ui,
+                    target,
+                    &start,
+                    &end,
+                    environment,
+                    origin.resize.map(|(edge, _)| edge),
+                );
             }
         } else if self.down {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
@@ -6588,36 +6627,49 @@ fn calendar_resize_times(
     if length <= Duration::zero() {
         return None;
     }
-    let delta =
-        f64::from(pointer.y - origin.resize_press_y?) / CalendarGridLayout::POINTS_PER_MINUTE;
+    let (edge, press_y) = origin.resize?;
+    let delta = f64::from(pointer.y - press_y) / CalendarGridLayout::POINTS_PER_MINUTE;
     if !delta.is_finite() {
         return None;
     }
     let steps = (delta / 15.0).round() as i64;
+    let signed_delta = Duration::try_minutes(steps.checked_mul(15)?)?;
+    let length_delta = match edge {
+        CalendarResizeEdge::Start => -signed_delta,
+        CalendarResizeEdge::End => signed_delta,
+    };
     let new_length = length
-        .checked_add(&Duration::try_minutes(steps.checked_mul(15)?)?)?
+        .checked_add(&length_delta)?
         .max(length.min(Duration::minutes(5)));
-    let new_end = old_start.checked_add_signed(new_length)?;
-    if new_end > end || new_end <= start {
+    let (new_start, new_end) = match edge {
+        CalendarResizeEdge::Start => (old_end.checked_sub_signed(new_length)?, old_end),
+        CalendarResizeEdge::End => (old_start, old_start.checked_add_signed(new_length)?),
+    };
+    if match edge {
+        CalendarResizeEdge::Start => new_start < start || new_start >= end,
+        CalendarResizeEdge::End => new_end > end || new_end <= start,
+    } {
         return None;
     }
-    let time_zone = origin.event.end.time_zone_id.clone();
-    let new_end = time_zone
-        .as_deref()
-        .and_then(|id| id.parse::<Tz>().ok())
-        .map_or_else(
-            || new_end.with_timezone(old_end.offset()),
-            |zone| new_end.with_timezone(&zone).fixed_offset(),
-        );
+    let draft = |original: &crate::domain::EventTime, new_time: DateTime<chrono::FixedOffset>| {
+        let old_time = original.instant?;
+        let time_zone = original.time_zone_id.clone();
+        let instant = if new_time == old_time {
+            old_time
+        } else {
+            time_zone
+                .as_deref()
+                .and_then(|id| id.parse::<Tz>().ok())
+                .map_or_else(
+                    || new_time.with_timezone(old_time.offset()),
+                    |zone| new_time.with_timezone(&zone).fixed_offset(),
+                )
+        };
+        Some(EventTimeDraft::Timed { instant, time_zone })
+    };
     Some((
-        EventTimeDraft::Timed {
-            instant: old_start,
-            time_zone: origin.event.start.time_zone_id.clone(),
-        },
-        EventTimeDraft::Timed {
-            instant: new_end,
-            time_zone,
-        },
+        draft(&origin.event.start, new_start)?,
+        draft(&origin.event.end, new_end)?,
     ))
 }
 
@@ -6627,7 +6679,7 @@ fn paint_calendar_drop(
     start: &EventTimeDraft,
     end: &EventTimeDraft,
     environment: ProductUiEnvironment,
-    resizing: bool,
+    resize_edge: Option<CalendarResizeEdge>,
 ) {
     let palette = environment.palette;
     let painter = ui.painter().with_clip_rect(target.visible);
@@ -6652,16 +6704,19 @@ fn paint_calendar_drop(
                 ),
             )
             .intersect(target.visible);
-            let label = if resizing {
-                format!(
+            let label = match resize_edge {
+                Some(CalendarResizeEdge::Start) => format!(
+                    "С {}",
+                    start.with_timezone(&environment.time_zone).format("%H:%M")
+                ),
+                Some(CalendarResizeEdge::End) => format!(
                     "До {}",
                     end.with_timezone(&environment.time_zone).format("%H:%M")
-                )
-            } else {
-                format!(
+                ),
+                None => format!(
                     "Перенести на {}",
                     start.with_timezone(&environment.time_zone).format("%H:%M")
-                )
+                ),
             };
             (rect, label)
         }
@@ -7577,145 +7632,170 @@ mod calendar_slot_tests {
     }
 
     #[test]
-    fn timed_resize_handle_preserves_start_and_emits_only_on_release() {
+    fn timed_resize_handles_preserve_opposite_edge_and_emit_only_on_release() {
         for mode in [
             CalendarPresentationMode::Day,
             CalendarPresentationMode::Week,
         ] {
-            for scenario in [
-                "grow",
-                "grow-short",
-                "minimum",
-                "return",
-                "escape",
-                "outside",
-                "reader",
-                "recurring",
-            ] {
-                let context = calendar_test_context();
-                let mut state = ProductUiState {
-                    calendar_mode: mode,
-                    ..ProductUiState::default()
-                };
-                let mut snapshot = snapshot(if scenario == "reader" {
-                    "reader"
-                } else {
-                    "owner"
-                });
-                let old_end = if matches!(scenario, "return" | "grow-short") {
-                    "10:04:00"
-                } else {
-                    "11:00:00"
-                };
-                let mut payload = serde_json::json!({
-                    "id": "resize-timed", "summary": "Длительность",
-                    "start": {"dateTime": "2026-12-09T10:00:00+03:00", "timeZone": "Europe/Moscow"},
-                    "end": {"dateTime": format!("2026-12-09T{old_end}+03:00"), "timeZone": "Europe/Moscow"}
-                });
-                if scenario == "recurring" {
-                    payload["recurringEventId"] = serde_json::json!("series");
-                }
-                let event = CalendarEvent::decode_api(&payload, "fixture").unwrap();
-                snapshot.events = vec![event.clone()];
-                frame(&context, &mut state, &snapshot, vec![]);
-                let (output, _) = frame(&context, &mut state, &snapshot, vec![]);
-                let color = Color32::from_rgb(0x12, 0x8f, 0xa8);
-                let card = output
-                    .shapes
-                    .iter()
-                    .find_map(|entry| match &entry.shape {
-                        egui::Shape::Rect(rect)
-                            if rect.fill == color
-                                && entry.clip_rect.contains(rect.rect.center()) =>
-                        {
-                            Some(rect.rect)
+            for edge in [CalendarResizeEdge::Start, CalendarResizeEdge::End] {
+                for scenario in [
+                    "grow",
+                    "grow-short",
+                    "minimum",
+                    "return",
+                    "escape",
+                    "outside",
+                    "reader",
+                    "recurring",
+                ] {
+                    let context = calendar_test_context();
+                    let mut state = ProductUiState {
+                        calendar_mode: mode,
+                        ..ProductUiState::default()
+                    };
+                    let mut snapshot = snapshot(if scenario == "reader" {
+                        "reader"
+                    } else {
+                        "owner"
+                    });
+                    let old_end = if matches!(scenario, "return" | "grow-short") {
+                        "10:04:00"
+                    } else {
+                        "11:00:00"
+                    };
+                    let mut payload = serde_json::json!({
+                        "id": "resize-timed", "summary": "Длительность",
+                        "start": {"dateTime": "2026-12-09T10:00:00+03:00", "timeZone": "Europe/Moscow"},
+                        "end": {"dateTime": format!("2026-12-09T{old_end}+03:00"), "timeZone": "Europe/Moscow"}
+                    });
+                    if scenario == "recurring" {
+                        payload["recurringEventId"] = serde_json::json!("series");
+                    }
+                    let event = CalendarEvent::decode_api(&payload, "fixture").unwrap();
+                    snapshot.events = vec![event.clone()];
+                    frame(&context, &mut state, &snapshot, vec![]);
+                    let (output, _) = frame(&context, &mut state, &snapshot, vec![]);
+                    let color = Color32::from_rgb(0x12, 0x8f, 0xa8);
+                    let card = output
+                        .shapes
+                        .iter()
+                        .find_map(|entry| match &entry.shape {
+                            egui::Shape::Rect(rect)
+                                if rect.fill == color
+                                    && entry.clip_rect.contains(rect.rect.center()) =>
+                            {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        })
+                        .expect("visible timed event");
+                    let point = egui::pos2(
+                        card.center().x,
+                        match edge {
+                            CalendarResizeEdge::Start => card.top() + 3.0,
+                            CalendarResizeEdge::End => card.bottom() - 3.0,
+                        },
+                    );
+                    let direction = if edge == CalendarResizeEdge::Start {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let target = point
+                        + egui::vec2(
+                            0.0,
+                            direction * if scenario == "minimum" { -48.0 } else { 12.0 },
+                        );
+                    let (hovered, _) = frame(
+                        &context,
+                        &mut state,
+                        &snapshot,
+                        vec![egui::Event::PointerMoved(point)],
+                    );
+                    if scenario != "reader" && scenario != "recurring" {
+                        assert_eq!(
+                            hovered.platform_output.cursor_icon,
+                            egui::CursorIcon::ResizeVertical,
+                            "{mode:?} {edge:?} {scenario}"
+                        );
+                    }
+                    let (_, intents) =
+                        frame(&context, &mut state, &snapshot, vec![press(point, true)]);
+                    assert!(intents.is_empty());
+                    let (_, intents) = frame(
+                        &context,
+                        &mut state,
+                        &snapshot,
+                        vec![egui::Event::PointerMoved(target)],
+                    );
+                    assert!(intents.is_empty());
+                    let release = match scenario {
+                        "return" => {
+                            frame(
+                                &context,
+                                &mut state,
+                                &snapshot,
+                                vec![egui::Event::PointerMoved(point)],
+                            );
+                            point
                         }
-                        _ => None,
-                    })
-                    .expect("visible timed event");
-                let point = egui::pos2(card.center().x, card.bottom() - 3.0);
-                let target =
-                    point + egui::vec2(0.0, if scenario == "minimum" { -48.0 } else { 12.0 });
-                let (hovered, _) = frame(
-                    &context,
-                    &mut state,
-                    &snapshot,
-                    vec![egui::Event::PointerMoved(point)],
-                );
-                if scenario != "reader" && scenario != "recurring" {
-                    assert_eq!(
-                        hovered.platform_output.cursor_icon,
-                        egui::CursorIcon::ResizeVertical,
-                        "{mode:?} {scenario}"
-                    );
-                }
-                let (_, intents) = frame(&context, &mut state, &snapshot, vec![press(point, true)]);
-                assert!(intents.is_empty());
-                let (_, intents) = frame(
-                    &context,
-                    &mut state,
-                    &snapshot,
-                    vec![egui::Event::PointerMoved(target)],
-                );
-                assert!(intents.is_empty());
-                let release = match scenario {
-                    "return" => {
-                        frame(
-                            &context,
-                            &mut state,
-                            &snapshot,
-                            vec![egui::Event::PointerMoved(point)],
-                        );
-                        point
-                    }
-                    "escape" => {
-                        frame(
-                            &context,
-                            &mut state,
-                            &snapshot,
-                            vec![egui::Event::Key {
-                                key: egui::Key::Escape,
-                                physical_key: None,
-                                pressed: true,
-                                repeat: false,
-                                modifiers: egui::Modifiers::NONE,
-                            }],
-                        );
-                        target
-                    }
-                    "outside" => egui::pos2(-10.0, -10.0),
-                    _ => target,
-                };
-                let (_, intents) = frame(
-                    &context,
-                    &mut state,
-                    &snapshot,
-                    vec![egui::Event::PointerMoved(release), press(release, false)],
-                );
-                if matches!(scenario, "grow" | "grow-short" | "minimum") {
-                    let new_end = match scenario {
-                        "minimum" => "10:05:00",
-                        "grow-short" => "10:19:00",
-                        _ => "11:15:00",
+                        "escape" => {
+                            frame(
+                                &context,
+                                &mut state,
+                                &snapshot,
+                                vec![egui::Event::Key {
+                                    key: egui::Key::Escape,
+                                    physical_key: None,
+                                    pressed: true,
+                                    repeat: false,
+                                    modifiers: egui::Modifiers::NONE,
+                                }],
+                            );
+                            target
+                        }
+                        "outside" => egui::pos2(-10.0, -10.0),
+                        _ => target,
                     };
-                    let draft = |time| EventTimeDraft::Timed {
-                        instant: DateTime::parse_from_rfc3339(&format!("2026-12-09T{time}+03:00"))
+                    let (_, intents) = frame(
+                        &context,
+                        &mut state,
+                        &snapshot,
+                        vec![egui::Event::PointerMoved(release), press(release, false)],
+                    );
+                    if matches!(scenario, "grow" | "grow-short" | "minimum") {
+                        let (new_start, new_end) = match (edge, scenario) {
+                            (CalendarResizeEdge::Start, "minimum") => ("10:55:00", old_end),
+                            (CalendarResizeEdge::Start, _) => ("09:45:00", old_end),
+                            (CalendarResizeEdge::End, "minimum") => ("10:00:00", "10:05:00"),
+                            (CalendarResizeEdge::End, "grow-short") => ("10:00:00", "10:19:00"),
+                            (CalendarResizeEdge::End, _) => ("10:00:00", "11:15:00"),
+                        };
+                        let draft = |time| EventTimeDraft::Timed {
+                            instant: DateTime::parse_from_rfc3339(&format!(
+                                "2026-12-09T{time}+03:00"
+                            ))
                             .unwrap(),
-                        time_zone: Some("Europe/Moscow".into()),
-                    };
-                    assert_eq!(
-                        intents,
-                        vec![ProductIntent::ResizeCalendarEvent {
-                            identity: event.identity(),
-                            start: draft("10:00:00"),
-                            end: draft(new_end),
-                        }],
-                        "{mode:?} {scenario}"
-                    );
-                } else {
-                    assert!(intents.is_empty(), "{mode:?} {scenario}: {intents:?}");
+                            time_zone: Some("Europe/Moscow".into()),
+                        };
+                        assert_eq!(
+                            intents,
+                            vec![ProductIntent::ResizeCalendarEvent {
+                                edge,
+                                identity: event.identity(),
+                                start: draft(new_start),
+                                end: draft(new_end),
+                            }],
+                            "{mode:?} {edge:?} {scenario}"
+                        );
+                    } else {
+                        assert!(
+                            intents.is_empty(),
+                            "{mode:?} {edge:?} {scenario}: {intents:?}"
+                        );
+                    }
+                    assert!(state.event_editor.is_none());
                 }
-                assert!(state.event_editor.is_none());
             }
         }
     }
@@ -9022,9 +9102,13 @@ fn show_timed_event_card(
     calendar: Option<&CalendarInfo>,
     environment: ProductUiEnvironment,
     (date, identity): (DateOnly, &CalendarEventIdentity),
-    can_resize: bool,
+    (can_resize_start, can_resize_end): (bool, bool),
     intents: &mut Vec<ProductIntent>,
-) -> (egui::Response, Option<egui::Response>) {
+) -> (
+    egui::Response,
+    Option<egui::Response>,
+    Option<egui::Response>,
+) {
     use crate::ui_icons::{Icon, paint_icon};
     use crate::ui_typography::{TextRole, font};
 
@@ -9062,22 +9146,44 @@ fn show_timed_event_card(
         ""
     };
     let hit_rect = card.intersect(clip);
-    let resize_rect = egui::Rect::from_min_max(
-        egui::pos2(card.left(), card.bottom() - 6.0),
+    // Keep at least a central hit region even on visually compressed events.
+    let handle_height = (card.height() / 4.0).min(6.0);
+    let resize_start_rect = egui::Rect::from_min_max(
+        card.left_top(),
+        egui::pos2(card.right(), card.top() + handle_height),
+    )
+    .intersect(clip);
+    let resize_end_rect = egui::Rect::from_min_max(
+        egui::pos2(card.left(), card.bottom() - handle_height),
         card.right_bottom(),
     )
     .intersect(clip);
-    let resize = (can_resize && writable && resize_rect.is_positive()).then(|| {
+    let resize_response = |rect: egui::Rect, edge: &'static str| {
         ui.interact(
-            resize_rect,
-            ui.make_persistent_id(("calendar-time-card-resize", date, identity)),
+            rect,
+            ui.make_persistent_id(("calendar-time-card-resize", edge, date, identity)),
             egui::Sense::drag(),
         )
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-    });
+    };
+    let resize_start = (can_resize_start && writable && resize_start_rect.is_positive())
+        .then(|| resize_response(resize_start_rect, "start"));
+    let resize_end = (can_resize_end && writable && resize_end_rect.is_positive())
+        .then(|| resize_response(resize_end_rect, "end"));
     let mut body_rect = hit_rect;
-    if resize.is_some() {
-        body_rect.max.y = body_rect.max.y.min(resize_rect.top()).max(body_rect.min.y);
+    if resize_start.is_some() {
+        body_rect.min.y = body_rect
+            .min
+            .y
+            .max(resize_start_rect.bottom())
+            .min(body_rect.max.y);
+    }
+    if resize_end.is_some() {
+        body_rect.max.y = body_rect
+            .max
+            .y
+            .min(resize_end_rect.top())
+            .max(body_rect.min.y);
     }
     let response = ui
         .interact(
@@ -9104,7 +9210,10 @@ fn show_timed_event_card(
     let accent = event_color.or(source_color).unwrap_or(palette.accent);
     let fill = if response.hovered()
         || response.has_focus()
-        || resize.as_ref().is_some_and(|r| r.hovered() || r.dragged())
+        || [resize_start.as_ref(), resize_end.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|r| r.hovered() || r.dragged())
     {
         color_over(accent, palette.surface, 0.85)
     } else {
@@ -9112,17 +9221,19 @@ fn show_timed_event_card(
     };
     let ink = calendar_solid_ink(fill);
     painter.rect_filled(card, 5.0, fill);
-    if resize
-        .as_ref()
-        .is_some_and(|r| response.hovered() || r.hovered() || r.dragged())
-    {
-        painter.line_segment(
-            [
-                egui::pos2(card.center().x - 6.0, card.bottom() - 3.0),
-                egui::pos2(card.center().x + 6.0, card.bottom() - 3.0),
-            ],
-            egui::Stroke::new(1.0, ink),
-        );
+    for (resize, y) in [
+        (resize_start.as_ref(), card.top() + handle_height / 2.0),
+        (resize_end.as_ref(), card.bottom() - handle_height / 2.0),
+    ] {
+        if resize.is_some_and(|r| response.hovered() || r.hovered() || r.dragged()) {
+            painter.line_segment(
+                [
+                    egui::pos2(card.center().x - 6.0, y),
+                    egui::pos2(card.center().x + 6.0, y),
+                ],
+                egui::Stroke::new(1.0, ink),
+            );
+        }
     }
     if response.has_focus() {
         painter.rect_stroke(
@@ -9133,7 +9244,7 @@ fn show_timed_event_card(
         );
     }
     if card.width() < 12.0 || card.height() < 13.0 {
-        return (response, resize);
+        return (response, resize_start, resize_end);
     }
     let show_lock = !writable && card.width() >= 104.0;
     if show_lock {
@@ -9177,7 +9288,7 @@ fn show_timed_event_card(
             false,
         );
     }
-    (response, resize)
+    (response, resize_start, resize_end)
 }
 
 fn show_workspace_task_row(

@@ -73,8 +73,8 @@ use crate::notification_preferences::{
     legacy_automatic_notifications_enabled,
 };
 use crate::product_ui::{
-    ProductIntent, ProductTransport, ProductUiEnvironment, ProductUiState, SupportProvider,
-    TaskFormData, TaskListFormData, WorkspaceUiStatus,
+    CalendarResizeEdge, ProductIntent, ProductTransport, ProductUiEnvironment, ProductUiState,
+    SupportProvider, TaskFormData, TaskListFormData, WorkspaceUiStatus,
 };
 use crate::shortcut_preferences::{
     WorkspaceShortcutAction, WorkspaceShortcutBinding, WorkspaceShortcutSettings,
@@ -5063,11 +5063,12 @@ impl CalendarApp {
                 self.start_move_calendar_event(identity, start, end);
             }
             ProductIntent::ResizeCalendarEvent {
+                edge,
                 identity,
                 start,
                 end,
             } => {
-                self.start_change_calendar_event_times(identity, start, end, true);
+                self.start_change_calendar_event_times(identity, start, end, Some(edge));
             }
             ProductIntent::SaveEvent {
                 identity,
@@ -5744,7 +5745,7 @@ impl CalendarApp {
         start: EventTimeDraft,
         end: EventTimeDraft,
     ) {
-        self.start_change_calendar_event_times(identity, start, end, false);
+        self.start_change_calendar_event_times(identity, start, end, None);
     }
 
     fn start_change_calendar_event_times(
@@ -5752,7 +5753,7 @@ impl CalendarApp {
         identity: CalendarEventIdentity,
         start: EventTimeDraft,
         end: EventTimeDraft,
-        resize: bool,
+        resize: Option<CalendarResizeEdge>,
     ) {
         if self.demo_mode
             || self.mutation_in_flight
@@ -5778,8 +5779,8 @@ impl CalendarApp {
             .calendars
             .iter()
             .any(|calendar| calendar.id == identity.calendar_id && calendar.is_writable())
-            || !(if resize {
-                is_valid_calendar_resize(event, &start, &end)
+            || !(if let Some(edge) = resize {
+                is_valid_calendar_resize(event, &start, &end, edge)
             } else {
                 is_new_range_of_same_duration(event, &start, &end)
             })
@@ -5808,8 +5809,8 @@ impl CalendarApp {
         self.refresh_after_mutation = false;
         self.egui_context.request_repaint();
         thread::spawn(move || {
-            let patch = if resize {
-                event_patch_for_resize(&expected.end)
+            let patch = if let Some(edge) = resize {
+                event_patch_for_resize(&expected.start, &expected.end, edge)
             } else {
                 event_patch_for_move(&expected.start, &expected.end)
             };
@@ -7287,9 +7288,14 @@ fn event_patch_for_move(start: &EventTimeDraft, end: &EventTimeDraft) -> EventPa
     }
 }
 
-fn event_patch_for_resize(end: &EventTimeDraft) -> EventPatch {
+fn event_patch_for_resize(
+    start: &EventTimeDraft,
+    end: &EventTimeDraft,
+    edge: CalendarResizeEdge,
+) -> EventPatch {
     EventPatch {
-        end: Some(end.clone()),
+        start: (edge == CalendarResizeEdge::Start).then(|| start.clone()),
+        end: (edge == CalendarResizeEdge::End).then(|| end.clone()),
         ..EventPatch::default()
     }
 }
@@ -7841,6 +7847,7 @@ fn is_valid_calendar_resize(
     event: &CalendarEvent,
     start: &EventTimeDraft,
     end: &EventTimeDraft,
+    edge: CalendarResizeEdge,
 ) -> bool {
     let (
         EventTimeDraft::Timed {
@@ -7862,7 +7869,10 @@ fn is_valid_calendar_resize(
     let minimum = old_duration.min(chrono::Duration::minutes(5));
     let delta = duration - old_duration;
     old_duration > chrono::Duration::zero()
-        && *start == old_start
+        && match edge {
+            CalendarResizeEdge::Start => *end == old_end,
+            CalendarResizeEdge::End => *start == old_start,
+        }
         && start_zone == &event.start.time_zone_id
         && end_zone == &event.end.time_zone_id
         && duration >= minimum
@@ -12778,26 +12788,35 @@ mod tests {
         };
         let start = draft("09:00:00");
         let end = draft("09:19:00");
-        assert!(super::is_valid_calendar_resize(&before, &start, &end));
-        assert!(!super::is_valid_calendar_resize(
+        assert!(super::is_valid_calendar_resize(
             &before,
             &start,
-            &draft("09:04:00")
+            &end,
+            super::CalendarResizeEdge::End
         ));
         assert!(!super::is_valid_calendar_resize(
             &before,
             &start,
-            &draft("09:03:00")
+            &draft("09:04:00"),
+            super::CalendarResizeEdge::End
         ));
         assert!(!super::is_valid_calendar_resize(
             &before,
             &start,
-            &draft("09:20:00")
+            &draft("09:03:00"),
+            super::CalendarResizeEdge::End
+        ));
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &start,
+            &draft("09:20:00"),
+            super::CalendarResizeEdge::End
         ));
         assert!(!super::is_valid_calendar_resize(
             &before,
             &draft("09:01:00"),
-            &end
+            &end,
+            super::CalendarResizeEdge::End
         ));
         let wrong_zone = EventTimeDraft::Timed {
             instant: DateTime::parse_from_rfc3339("2026-03-09T09:19:00+03:00").unwrap(),
@@ -12806,7 +12825,8 @@ mod tests {
         assert!(!super::is_valid_calendar_resize(
             &before,
             &start,
-            &wrong_zone
+            &wrong_zone,
+            super::CalendarResizeEdge::End
         ));
 
         let mut resized = original.clone();
@@ -12823,13 +12843,107 @@ mod tests {
         let result = synthetic_service(&executor, &SyntheticMutationClock, &journal)
             .patch_event(
                 &identity,
-                super::event_patch_for_resize(&end),
+                super::event_patch_for_resize(&start, &end, super::CalendarResizeEdge::End),
                 MutationAuthorization::UserSave,
             )
             .unwrap();
         let request = executor.event_patch_body.lock().unwrap();
         assert_eq!(request.as_ref().unwrap().as_object().unwrap().len(), 1);
         assert!(request.as_ref().unwrap().get("end").is_some());
+        drop(request);
+        let mut initial = WorkspaceSnapshot::empty();
+        initial.events.push(before);
+        let (mut app, store) = synthetic_calendar_app(initial);
+        deliver_mutation_success(
+            &mut app,
+            MutationAction::EventMove,
+            MutationExpectation::EventMove(super::EventMoveExpectation {
+                identity,
+                start,
+                end,
+            }),
+            result,
+        );
+        assert_eq!(app.snapshot.events[0], after);
+        assert_eq!(store.load().unwrap().events[0], after);
+    }
+
+    #[test]
+    fn event_resize_patches_only_start_and_accepts_only_relative_quarter_hours_or_minimum() {
+        let mut original = synthetic_event("event-1", "Original title");
+        original["start"] =
+            json!({"dateTime":"2026-03-09T09:00:00+03:00", "timeZone":"Europe/Moscow"});
+        original["end"] =
+            json!({"dateTime":"2026-03-09T09:04:00+03:00", "timeZone":"Europe/Moscow"});
+        let before = CalendarEvent::decode_api(&original, "cal-1").unwrap();
+        let draft = |time| EventTimeDraft::Timed {
+            instant: DateTime::parse_from_rfc3339(&format!("2026-03-09T{time}+03:00")).unwrap(),
+            time_zone: Some("Europe/Moscow".into()),
+        };
+        let start = draft("08:45:00");
+        let end = draft("09:04:00");
+        assert!(super::is_valid_calendar_resize(
+            &before,
+            &start,
+            &end,
+            super::CalendarResizeEdge::Start
+        ));
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &draft("09:00:00"),
+            &end,
+            super::CalendarResizeEdge::Start
+        ));
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &draft("09:01:00"),
+            &end,
+            super::CalendarResizeEdge::Start
+        ));
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &draft("08:44:00"),
+            &end,
+            super::CalendarResizeEdge::Start
+        ));
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &start,
+            &draft("09:19:00"),
+            super::CalendarResizeEdge::Start
+        ));
+        let wrong_zone = EventTimeDraft::Timed {
+            instant: DateTime::parse_from_rfc3339("2026-03-09T08:45:00+03:00").unwrap(),
+            time_zone: None,
+        };
+        assert!(!super::is_valid_calendar_resize(
+            &before,
+            &wrong_zone,
+            &end,
+            super::CalendarResizeEdge::Start
+        ));
+
+        let mut resized = original.clone();
+        resized["start"]["dateTime"] = json!("2026-03-09T08:45:00+03:00");
+        let after = CalendarEvent::decode_api(&resized, "cal-1").unwrap();
+        let identity = before.identity();
+        let executor = SyntheticMutationExecutor::new([
+            synthetic_response(json!({"id":"cal-1","summary":"Calendar","accessRole":"writer"})),
+            synthetic_response(original),
+            synthetic_response(json!({"id":"event-1"})),
+            synthetic_response(resized),
+        ]);
+        let journal = MemoryMutationJournalStore::default();
+        let result = synthetic_service(&executor, &SyntheticMutationClock, &journal)
+            .patch_event(
+                &identity,
+                super::event_patch_for_resize(&start, &end, super::CalendarResizeEdge::Start),
+                MutationAuthorization::UserSave,
+            )
+            .unwrap();
+        let request = executor.event_patch_body.lock().unwrap();
+        assert_eq!(request.as_ref().unwrap().as_object().unwrap().len(), 1);
+        assert!(request.as_ref().unwrap().get("start").is_some());
         drop(request);
         let mut initial = WorkspaceSnapshot::empty();
         initial.events.push(before);
