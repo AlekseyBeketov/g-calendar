@@ -2,6 +2,13 @@
 
 User-facing changes are recorded here. Git tags use `vMAJOR.MINOR.PATCH`; each distributed build also has a strictly increasing build number.
 
+## 1.1.0 — 2026-12-28
+
+- Resize timed calendar events by dragging either edge, keeping the opposite edge fixed.
+- Preserve manual task order within equal dates and correct task sorting and reordering in date-based views.
+- Repair Google OAuth setup with explicit import of the same desktop client configuration and secure local macOS Keychain storage.
+- Provide privacy-safe OAuth and Keychain failure diagnostics without logging credentials.
+
 ## 1.0.1 — 2026-12-22
 
 - Restore the calendar’s own icon in the macOS Dock.
